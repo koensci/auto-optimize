@@ -172,6 +172,10 @@ def main(argv=None):
 		help='runs on further seeds (default: %(default)s)')
 	parser.add_argument('--scan-only', action='store_true',
 		help='read the source and stop, running nothing')
+	parser.add_argument('--fixed-input', action='store_true',
+		help='deterministic fixed-input benchmark (seed does not vary the '
+		'input): run the static unseeded-randomness scan and skip multi-seed '
+		'timing runs')
 	parser.add_argument('--keep', action='store_true',
 		help='keep the runs/seedcheck-* directories')
 
@@ -211,16 +215,23 @@ def main(argv=None):
 	if args.scan_only:
 		return 0
 
+	if args.fixed_input:
+		print('\nfixed-input mode: skipping multi-seed spread runs (seed does '
+			'not vary the input; run-to-run noise is measured by A0\'s '
+			'baseline runs).')
+		return 1 if (findings or unseedable) else 0
+
 	run_iteration.check_lease(config)
 
 	print('\nrunning seed {} {} times, then {} further seed(s)'.format(seed,
 		args.repeats, args.others))
 
 	# One cache for every run of the check: they all run the same code, and
-	# a fresh one keeps a cache from before an edit out of the comparison.
+	# CoW-seeding from A0's existing cache avoids a redundant cold build.
 	cache = os.path.join(iteration, 'cache', 'seedcheck')
 	shutil.rmtree(cache, ignore_errors=True)
 	os.makedirs(cache)
+	autoopt._clone_cache(autoopt._existing_a0_cache(root), cache)
 
 	same = []
 	for index in range(args.repeats):

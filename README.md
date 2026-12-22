@@ -1,7 +1,12 @@
 <h1 align="center"><img src="docs/banner/banner.png" alt="auto-optimize" width="880"></h1>
 
-[![CI](https://github.com/jmschrei/auto-optimize/actions/workflows/ci.yml/badge.svg)](https://github.com/jmschrei/auto-optimize/actions/workflows/ci.yml)
+[![CI](https://github.com/koensci/auto-optimize/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/auto-optimize/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> **Google Antigravity & Apple Silicon macOS Fork:** This repository is a fork of Jacob Schreiber's [**`jmschrei/auto-optimize`**](https://github.com/jmschrei/auto-optimize) (Programmable Genomics Laboratory @ UMass Chan Medical School), porting the full multi-agent `auto-optimize-code` skill natively to **Google Antigravity** (Gemini) and **macOS / Apple Silicon** alongside Linux:
+> - **Native Antigravity orchestration:** Maps Setup, Idea Miner, Orchestrator, Iteration, and Document-Writer subagents directly to Antigravity's `invoke_subagent`, `send_message`, `ask_question`, and `run_command` tools, with sandbox-friendly workspace layouts and root [`plugin.json`](plugin.json) plugin metadata.
+> - **Native macOS & Apple Silicon support:** Replaces Linux-only `/proc` CPU sampling with native Mach `host_statistics(HOST_CPU_LOAD_INFO)` (`CpuSampler` & `autoopt.py busy`), wraps timed CPU runs with `/usr/sbin/taskpolicy -t 0 -l 0` to prevent E-core demotion jitter, and adds APFS copy-on-write (`cp -cR`) / Linux reflink cache seeding so compiled/JIT iterations avoid redundant cold rebuilds.
+> - **Synced with upstream:** Includes all upstream post-`v1.0.0` correctness fixes from `jmschrei/auto-optimize` (through PR #41).
 
 [[Example Dashboard](https://claude.ai/artifact/724GcNKDAktnrgNkGxwh2f)] [[Glossay-Annotated Dashboard](https://claude.ai/artifact/S1nrSF1CSE3KLpZBEDxomB)]
 
@@ -50,73 +55,50 @@ also comprehensive documentation of a non-trivial tool.
 
 ## Requirements
 
-- Claude Code. The skill spawns subagents and asks you questions, so it needs
-  Claude Code's Agent and AskUserQuestion tools; the orchestrator, itself a
-  subagent, spawns the iteration subagents.
-- Linux, Python 3.9 or later as `python3`, git and tar. The skill's scripts use
-  only the standard library.
-- For the dashboard in a notebook: JupyterLab, IPython and plotly; psutil for
-  the host and process panels.
+- **Google Antigravity** (App, IDE, or `agy` CLI). The skill spawns subagents and asks you questions using Antigravity's `invoke_subagent` (`TypeName="self"`), `send_message`, `ask_question`, and `run_command` tools; the orchestrator, itself a subagent, spawns the iteration subagents.
+- **Linux or macOS (Apple Silicon & Intel)**, Python 3.9 or later as `python3`, `git`, and `tar`. The skill's scripts use only the standard library. (On macOS, CPU quietness uses Mach `host_statistics` natively; `/usr/sbin/taskpolicy -t 0 -l 0` is recommended for CPU benchmarks on Apple Silicon; `--workers` thread counting remains Linux `/proc`-only.)
+- For the static HTML or notebook dashboard: `plotly` and `psutil` (plus JupyterLab/IPython for notebooks); when missing from system Python, run `uv run --with plotly --with psutil python3 ...`.
 - For a benchmark that uses GPUs: `CUDA_VISIBLE_DEVICES` set by the machine's
   GPU allocator, which the interview asks about.
 
-`auto-optimize doctor` checks these once the installer is available (below).
+`auto-optimize doctor --client antigravity` checks these once the installer is available (below).
 
 ## Install
 
-The skill is one folder, `skills/auto-optimize-code/`. Each method below puts
-that folder where Claude Code looks for skills; use one of them.
+The skill is one self-contained folder, `skills/auto-optimize-code/`. Each method below puts it where **Google Antigravity** discovers skills (or as a plugin); use one method only.
 
-**As a Claude Code plugin.** In Claude Code:
-
-```
-/plugin install auto-optimize --marketplace jmschrei/auto-optimize
-```
-
-or, in two steps, `/plugin marketplace add jmschrei/auto-optimize` and then
-`/plugin install auto-optimize@auto-optimize`. From a shell, `claude plugin
-marketplace add jmschrei/auto-optimize` and then `claude plugin install
-auto-optimize@auto-optimize`. The skill shows as
-`auto-optimize:auto-optimize-code`. Update it with `claude plugin update
-auto-optimize@auto-optimize`.
-
-**With the installer, no clone.** With [uv](https://docs.astral.sh/uv/):
+**For Google Antigravity — from a clone with the installer (recommended):**
 
 ```bash
-uvx auto-optimize install              # into ~/.claude/skills/, for every project
-uvx auto-optimize install --project    # into ./.claude/skills/, for this project only
+git clone https://github.com/koensci/auto-optimize
+cd auto-optimize
+uv run auto-optimize install --client antigravity --symlink   # into ~/.gemini/config/skills/auto-optimize-code
+# Or project-scoped (into ./.agents/skills/auto-optimize-code):
+uv run auto-optimize install --client antigravity --project
 ```
 
-or `pipx run auto-optimize install`, or `pip install auto-optimize` and then
-`auto-optimize install`. Run `install` again with a newer version to update.
-The installer writes nothing until you run `install`, and replaces only a
-copy it made itself; `--force` replaces anything else at that path.
+**For Google Antigravity — by hand (symlink or copy):**
+
+```bash
+mkdir -p ~/.gemini/config/skills
+ln -s "$PWD/skills/auto-optimize-code" ~/.gemini/config/skills/auto-optimize-code
+```
+
+**As an Antigravity plugin:** Copy or symlink the repository root (which contains [`plugin.json`](plugin.json) and `skills/auto-optimize-code/`) into `~/.gemini/config/plugins/auto-optimize` (or `<workspace>/.agents/plugins/auto-optimize`).
+
+**Installer commands:**
 
 | Command | Does |
 |---|---|
-| `auto-optimize install [--project [DIR] \| -d DIR] [--symlink] [-f]` | copy (or link) the skill into a skills folder |
-| `auto-optimize uninstall [--project [DIR] \| -d DIR] [-f]` | remove a copy the installer made |
-| `auto-optimize list` | every copy Claude Code would load from here: user, project and plugin, and a clone of this repository from before 1.0.0, which competes with the skill |
-| `auto-optimize path` | the installed skill's folder |
-| `auto-optimize doctor` | check Linux, `python3`, git, tar, the dashboard's modules and the installed copies |
+| `auto-optimize install --client antigravity [--project [DIR] \| -d DIR] [--symlink] [-f]` | copy (or link) the skill into `~/.gemini/config/skills/` (or `.agents/skills/` with `--project`) |
+| `auto-optimize uninstall --client antigravity [--project [DIR] \| -d DIR] [-f]` | remove a copy the installer made |
+| `auto-optimize list --client antigravity` | list every installed copy Antigravity would load from here (user, project, and plugin) |
+| `auto-optimize path --client antigravity` | print the installed skill's folder |
+| `auto-optimize doctor --client antigravity` | check Linux/macOS, `python3`, `git`, `tar`, `taskpolicy` (macOS), dashboard modules, and installed copies |
 
-When `CLAUDE_CONFIG_DIR` is set, the installer uses its `skills/` folder in
-place of `~/.claude/skills/`.
+When `ANTIGRAVITY_CONFIG_DIR` is set, `--client antigravity` uses its `skills/` folder in place of `~/.gemini/config/skills/`. (For original Claude Code usage, see upstream [`jmschrei/auto-optimize`](https://github.com/jmschrei/auto-optimize); omitting `--client` defaults to `~/.claude/skills/` for CLI compatibility.)
 
-**From a clone, linked.** Edits in the clone and `git pull` reach Claude Code
-at once:
-
-```bash
-git clone https://github.com/jmschrei/auto-optimize
-cd auto-optimize
-uv run auto-optimize install --symlink      # or: ln -s "$PWD/skills/auto-optimize-code" ~/.claude/skills/
-```
-
-**By hand.** Copy `skills/auto-optimize-code/` into any skills folder. It is
-self-contained and carries its own `LICENSE`.
-
-Install it one way only: Claude Code loads every copy it finds, and two copies
-of one skill compete for the same requests. `auto-optimize list` shows them.
+Install it one way only: Antigravity loads every copy it finds, and two copies of one skill compete for the same requests. `auto-optimize list --client antigravity` shows them.
 
 ## A first search
 
@@ -135,11 +117,11 @@ The quickest test is the example in this repository, a correct and slow
 one-hot encoder:
 
 ```bash
-git clone https://github.com/jmschrei/auto-optimize
+git clone https://github.com/koensci/auto-optimize
 cd auto-optimize/examples/one-hot
 python3 -m pip install numpy      # the example's dependency; add numba if the search may use it
 python3 onehot.py                 # prints a small encoding: the code runs
-claude
+# Open this folder in Google Antigravity (or run `agy`)
 ```
 
 Then ask:

@@ -14,7 +14,7 @@ command*). What the commands read and write on disk is in
 python3 $AO/autoopt.py init <work> --task … --command … --objective … --direction max|min [--unit U] [--gates JSON] [--observers a,b]
                               [--runs 5] [--staged [--confirm-runs 10]] [--seed-base N] [--gpus-per-agent 1] [--timeout S]
                               [--no-gpu | --gpu-command '<allocator> --'] [--floor V] [--workers N] [--build-env VAR=VALUE …]
-                              [--subagent-model opus|sonnet|haiku|fable] [--promote auto|orchestrator] [--after JSON]
+                              [--subagent-model inherit|pro|flash|flash_lite] [--promote auto|orchestrator] [--after JSON]
                               [--validation-command CMD --validation-measures a,b --validation-note TEXT]
                               [--copy PATH …] [--repo REPO [--allow-dirty]] [--tests CMD [--tests-path tests] [--tests-timeout S]] [--force]
 python3 $AO/autoopt.py tests-branch <original> --work <work> [--date YYYY-MM-DD]     # step 1: check, clone, branch
@@ -24,8 +24,8 @@ python3 $AO/autoopt.py config <work> [--set KEY=VALUE … --add-observer NAME �
 python3 $AO/autoopt.py setup <work> [--ask Q [--recommend A] | --answer A | --force | --done]
 python3 $AO/autoopt.py prove <work> [copies …] [--make NAMES] [--dir DIR] [--compare CMD] [--background]   # copies: default every one in the scratch directory
 python3 $AO/autoopt.py prove <work> --id A7 --checker PATH --checker-row FILE --faults FILE [--timeout 240]
-python3 $AO/autoopt.py width <work> [--counts 1,2,4] [--reps N] [--write] [--background]
-python3 $AO/autoopt.py busy <work> [--seconds 2]
+python3 $AO/autoopt.py width <work> [--counts 1,2,4] [--reps N] [--plan-only] [--write] [--background]
+python3 $AO/autoopt.py busy <work> [--seconds 2] [--wait] [--poll 10] [--timeout 300]
 python3 $AO/autoopt.py price <work>                       # after A0: what the later steps that run the base cost
 python3 $AO/autoopt.py harness <work> [--accept --reason '…']
 python3 $AO/autoopt.py mine <work> [--done] [--force] [--without-profile]
@@ -55,8 +55,8 @@ python3 $AO/autoopt.py bg <work> <log> '<command>'       # a long command of the
 python3 $AO/autoopt.py wait LOG [--pid N] [--max 200]
 python3 $AO/autoopt.py tokens <work> [--since T] [--subagents-only] [--session ID …] [--exclude-session ID …] [--projects DIR] [--all-projects] [--json]
 # reads the transcripts of the search's own project folders (config.json `origin`, the work directory and its parents), written since shortly before A0; --all-projects reads every one
-python3 $AO/autoopt.py final <work> [--id best] [--json] [--background]
-python3 $AO/autoopt.py end <work> [--reason WORD|TEXT] [--id N] [--background | --reopen]
+python3 $AO/autoopt.py final <work> [--id best] [--no-threads] [--json] [--background]
+python3 $AO/autoopt.py end <work> [--reason WORD|TEXT] [--id N] [--no-threads] [--background | --reopen]
 python3 $AO/autoopt.py path <work> [--id N|best] [--markdown|--json]
 python3 $AO/autoopt.py table <work> [--fields a,b|all] [--status S,…] [--category C,…] [--round N] [--parent A5]
                               [--frontier] [--promoted] [--sort [-]FIELD|best] [--limit N] [--tsv|--json]   # read-only
@@ -151,7 +151,7 @@ gate. When `notes.md` exists, it re-assembles `README.md` at the end.
 python3 $AO/check_seeding.py $WORK/autooptimize/iterations/0
 ```
 
-`--seed N` is the seed to repeat (default: the search's first), `--repeats N` the runs on it (2), `--others N` the runs on further seeds (2); `--scan-only` reads the source for unseeded randomness and stops; `--keep` keeps the `runs/seedcheck-*` directories and the compiler cache.
+`--seed N` is the seed to repeat (default: the search's first), `--repeats N` the runs on it (2), `--others N` the runs on further seeds (2); `--scan-only` reads the source for unseeded randomness and stops; `--fixed-input` runs the static scan and skips multi-seed runs for deterministic fixed-input benchmarks (exits 0 if clean, 1 if unseeded randomness is found); `--keep` keeps the `runs/seedcheck-*` directories and the compiler cache.
 
 Exit codes: 0 OK, 1 WARNING (the same seed moved the objective by half or more
 of what changing it did), 2 FAIL (different seeds gave identical answers), 3
@@ -165,10 +165,10 @@ unless `--keep`. What to do about each verdict:
 
 ```bash
 python3 $AO/paired.py --a DIR_A --b DIR_B --cmd "python3 probe.py --src {src}" [--env K=V …] [--min-pairs 8] [--max-pairs 24] [--alpha 0.005]
-                       [--direction min|max] [--regex PATTERN] [--cap-hours H] [--run-timeout S] [--log FILE] [--json]
+                       [--direction min|max] [--regex PATTERN] [--cap-hours H] [--run-timeout S] [--skip-warmup] [--log FILE] [--json]
 ```
 
-`--regex` is a pattern whose first group is the seconds on the command's last line, for output whose last number is not the time. `--cap-hours` exits 3 before the first pair when `--min-pairs` would take longer; a recorded run past `--run-timeout` seconds (default: ten times that side's unrecorded run, plus 60) is killed, and that exits 4. `--cmd` runs once per timing in a fresh shell with `{src}` and `{side}` (`a`/`b`) substituted; it prints the seconds as the last number on its last line and exits non-zero when its output is wrong. Each side gets `<dir>/.paired-cache` as its compiler cache. The stop rule is the exact two-sided sign test.
+`--regex` is a pattern whose first group is the seconds on the command's last line, for output whose last number is not the time. `--cap-hours` exits 3 before the first pair when `--min-pairs` would take longer (or right after pair 1 with `--skip-warmup`); a recorded run past `--run-timeout` seconds (default: ten times that side's unrecorded run, plus 60) is killed, and that exits 4. `--skip-warmup` omits the two unrecorded warmup runs when caches/binaries are already warm (pricing from pair 1 instead). `--cmd` runs once per timing in a fresh shell with `{src}` and `{side}` (`a`/`b`) substituted; it prints the seconds as the last number on its last line and exits non-zero when its output is wrong. Each side gets `<dir>/.paired-cache` as its compiler cache. The stop rule is the exact two-sided sign test.
 
 `verdict` is `B better`, `B worse`, or `no difference resolved` when 24 pairs
 end with p ≥ alpha. It exits non-zero, having decided nothing, if any run

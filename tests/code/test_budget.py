@@ -108,7 +108,8 @@ def main():
 		done.stderr[-400:])
 	out = run(AUTOOPT, 'status', work, '--brief').stdout
 	suite.check('status says the budget is spent and to brief the idea left',
-		'is spent, so no new stage opens: brief the 1 idea(s) left' in out
+		'is spent, so no new stage opens' in out
+		and 'brief the 1 idea(s) left' in out
 		and 'run `autoopt.py mine' not in out, out[-600:])
 	config = autoopt.load_config(search)
 	state = autoopt.load_state(search)

@@ -464,7 +464,7 @@ def search_action(work, root, state, config, after, rows):
 	if setup.get('status') == 'waiting':
 		return 'stop', ('the setup subagent asked the user: {}. Ask them in '
 			'one call, then python3 {} setup {} --answer "<their words>" and '
-			'send the message it prints to the setup subagent (SendMessage); '
+			'send the message it prints to the setup subagent (send_message); '
 			'if it is gone, spawn the prompt printed after the message'.format(
 			setup.get('question'), ao, work))
 

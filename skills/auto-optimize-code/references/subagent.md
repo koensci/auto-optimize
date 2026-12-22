@@ -43,11 +43,11 @@ and still writes `metrics.json` with the objective, every gate and every
 observer. An idea that changes what the objective means is a different
 search.
 
-**3. Run the iteration.** Your brief says whether the runner goes in the
+**3. Run the iteration.** On a CPU benchmark, verify the machine is quiet first (`python3 $AO/autoopt.py busy $WORK --wait`, and note `run_iteration.py` also checks CPU usage and waits up to 120 s if busy before starting timed runs). Your brief says whether the runner goes in the
 foreground or the background:
 
 ```bash
-python3 $AO/run_iteration.py $DIR    # foreground, timeout: 240000
+python3 $AO/run_iteration.py $DIR    # foreground (run_command, WaitMsBeforeAsync: 10000)
 
 python3 $AO/run_iteration.py $DIR --background   # writes probe/runner.log
 python3 $AO/autoopt.py wait $DIR/probe/runner.log                  # repeat until `wait: finished`
@@ -165,6 +165,13 @@ a gain, and its delta can be several times the runner's.
   across three sweeps.
 - **Never time A once, then B**: drift between the two can exceed the change.
   Interleave, and report each repetition.
+- **Slow-build / compiled code (>15–20 s compile, e.g., Rust LTO or C++):**
+  skip open-ended multi-variant release sweeps, which quietly burn 15–25 min
+  per iteration. Implement one clean, well-reasoned variant, verify parity on a
+  small fast fixture (`checks/compare` or a small input slice), cap ad-hoc
+  pre-runner timing to at most 1–2 quick `checks/time_one.py` calls (only when
+  tuning a concrete parameter or sanity-checking a risky pivot), and proceed
+  promptly to `run_iteration.py`.
 
 Before pricing the parts of the root (`references/measuring.md`, *Profile the
 root you are actually on*), reading generated code (*Reading the generated

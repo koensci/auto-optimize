@@ -70,10 +70,11 @@ candidates:
 - a cached scratch build (below).
 
 Each tool gets a row in `tools/README.md`, appended under a lock
-(`T=$WORK/autooptimize/tools/README.md; flock "$T" -c "cat >> '$T'" <
-$DIR/probe/row.md`, Linux): what it does, typical use, and its measured
-cost. A tool's interface is documented
-there, not only in a docstring.
+(on Linux: `T=$WORK/autooptimize/tools/README.md; flock "$T" -c "cat >> '$T'" <
+$DIR/probe/row.md`; portable Linux/macOS via Python `fcntl.flock`:
+`python3 -c "import fcntl, sys; f=open(sys.argv[1],'a'); fcntl.flock(f, fcntl.LOCK_EX); f.write(open(sys.argv[2]).read())" "$WORK/autooptimize/tools/README.md" "$DIR/probe/row.md"`):
+what it does, typical use, and its measured cost. A tool's interface is
+documented there, not only in a docstring.
 
 ## The checker library
 

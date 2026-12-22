@@ -344,3 +344,34 @@ def test_the_module_runs_as_a_command():
 
 	assert done.returncode == 0, done.stderr
 	assert done.stdout.strip() == 'auto-optimize ' + __version__
+
+
+def test_antigravity_client_install_project_list_path_doctor_uninstall(
+		home, monkeypatch, capsys):
+	agy_cfg = home / 'antigravity-config'
+	monkeypatch.setenv('ANTIGRAVITY_CONFIG_DIR', str(agy_cfg))
+
+	args = cli.parser().parse_args(['install', '--client', 'antigravity'])
+	assert cli.target_dir(args) == str(agy_cfg / 'skills')
+
+	args = cli.parser().parse_args(['install', '--client', 'antigravity',
+		'--project'])
+	assert cli.target_dir(args) == str(home / 'project' / '.agents' / 'skills')
+
+	assert cli.main(['install', '--client', 'antigravity']) == 0
+	installed = agy_cfg / 'skills' / 'auto-optimize-code'
+	assert (installed / 'SKILL.md').is_file()
+
+	assert cli.main(['list', '--client', 'antigravity']) == 0
+	assert str(installed) in capsys.readouterr().out
+
+	assert cli.main(['path', '--client', 'antigravity']) == 0
+	assert capsys.readouterr().out.strip() == str(installed)
+
+	assert cli.main(['doctor', '--client', 'antigravity']) == 0
+	out = capsys.readouterr().out
+	assert 'installed skills: auto-optimize-code (user, copy)' in out
+
+	assert cli.main(['uninstall', '--client', 'antigravity']) == 0
+	assert not installed.exists()
+	assert cli.main(['path', '--client', 'antigravity']) == 1

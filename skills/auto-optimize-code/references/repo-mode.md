@@ -145,7 +145,8 @@ fails the same way.
   `(cd {src} && python3 setup.py build_ext --inplace -q) && …`, which skips
   up-to-date extensions, so after a commit's first run it costs seconds. With
   `gpus_per_agent` above 1 several runs start at once and race on the build;
-  put `flock {cache}/build.lock` (Linux) in front of it.
+  put `flock {cache}/build.lock` (Linux) or a small Python `fcntl.flock` lock
+  wrapper (macOS/portable) in front of it.
 - **A project that is built, not installed** (C, C++, Rust; no `pyproject.toml`
   or `setup.py`) is the same with its own build: `(cd {src} && make -j8 -s) && …`
   in `--command`, and `make -C {src} test` (or the repository's test target) as

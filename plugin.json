@@ -1,0 +1,16 @@
+{
+  "name": "auto-optimize",
+  "displayName": "Auto Optimize Code",
+  "version": "1.0.0",
+  "description": "Antigravity + macOS/Linux port of jmschrei/auto-optimize: iteratively search for faster, leaner, or smaller code via isolated git worktrees, subagents, statistical gates, and paired confirmation.",
+  "author": {
+    "name": "Jacob Schreiber (upstream); koensci (Antigravity & macOS port)",
+    "url": "https://github.com/koensci/auto-optimize"
+  },
+  "repository": "https://github.com/koensci/auto-optimize",
+  "suggestedPrompts": [
+    "Use auto-optimize-code to make this hot loop faster while keeping outputs bitwise identical.",
+    "Check how my running auto-optimize search is going and show the frontier.",
+    "Ship the winning auto-optimize iteration as a clean branch or pull request."
+  ]
+}

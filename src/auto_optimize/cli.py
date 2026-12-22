@@ -1,19 +1,23 @@
-"""Install, list, locate and check the auto-optimize Claude Code skills.
+"""Install, list, locate and check the auto-optimize skills (Antigravity & Claude Code).
 
-	auto-optimize install [SKILL ...] [--project [DIR] | -d DIR] [--symlink]
-	                      [-f]
-	auto-optimize uninstall [SKILL ...] [--project [DIR] | -d DIR] [-f]
-	auto-optimize list
-	auto-optimize path [SKILL] [--bundled]
-	auto-optimize doctor
+	auto-optimize install [SKILL ...] [--client {claude,antigravity}]
+	                      [--project [DIR] | -d DIR] [--symlink] [-f]
+	auto-optimize uninstall [SKILL ...] [--client {claude,antigravity}]
+	                        [--project [DIR] | -d DIR] [-f]
+	auto-optimize list [--client {claude,antigravity}]
+	auto-optimize path [SKILL] [--client {claude,antigravity}] [--bundled]
+	auto-optimize doctor [--client {claude,antigravity}]
 
 A skill is named in full (auto-optimize-code) or by the part after
 `auto-optimize-` (code). With no SKILL, install and uninstall act on every
 skill this package ships.
 
-Claude Code reads user skills from ~/.claude/skills/ ($CLAUDE_CONFIG_DIR/skills
-when that is set) and project skills from <project>/.claude/skills/. Nothing is
-installed on `pip install`; only `auto-optimize install` writes there.
+Antigravity (`--client antigravity`) reads user skills from
+~/.gemini/config/skills/ ($ANTIGRAVITY_CONFIG_DIR/skills when set) and project
+skills from <project>/.agents/skills/. Claude Code (default) reads user skills
+from ~/.claude/skills/ ($CLAUDE_CONFIG_DIR/skills when set) and project skills
+from <project>/.claude/skills/. Nothing is installed on `pip install`; only
+`auto-optimize install` writes there.
 
 Standard library only, Python 3.9 or later.
 """
@@ -134,28 +138,40 @@ def choose(names, available):
 # Where skills go
 ###
 
-def config_dir():
-	"""~/.claude, or $CLAUDE_CONFIG_DIR when set."""
+def config_dir(client='claude'):
+	"""Client config folder: ~/.claude (or $CLAUDE_CONFIG_DIR) for Claude Code,
+	~/.gemini/config (or $ANTIGRAVITY_CONFIG_DIR) for Antigravity."""
+
+	if client == 'antigravity':
+		return os.environ.get('ANTIGRAVITY_CONFIG_DIR') or os.path.join(
+			os.path.expanduser('~'), '.gemini', 'config')
 
 	return os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(
 		os.path.expanduser('~'), '.claude')
 
 
-def user_skills_dir():
-	return os.path.join(config_dir(), 'skills')
+def user_skills_dir(client='claude'):
+	return os.path.join(config_dir(client), 'skills')
+
+
+def project_skills_rel(client='claude'):
+	return ('.agents', 'skills') if client == 'antigravity' else (
+		'.claude', 'skills')
 
 
 def target_dir(args):
 	"""The skills folder an install or uninstall acts on."""
+
+	client = getattr(args, 'client', 'claude')
 
 	if args.directory:
 		return os.path.abspath(os.path.expanduser(args.directory))
 
 	if args.project is not None:
 		return os.path.join(os.path.abspath(os.path.expanduser(args.project)),
-			'.claude', 'skills')
+			*project_skills_rel(client))
 
-	return user_skills_dir()
+	return user_skills_dir(client)
 
 
 def ownership(dest, name):
@@ -271,6 +287,7 @@ def uninstall_one(name, skills_dir, force=False):
 
 
 def install(args):
+	client = getattr(args, 'client', 'claude')
 	skills = bundled_skills()
 	skills_dir = target_dir(args)
 
@@ -281,7 +298,7 @@ def install(args):
 			skills[name]) or '', dest, ' -> ' + os.path.realpath(dest)
 			if args.symlink else ''))
 
-	if duplicates(installations()):
+	if duplicates(installations(client=client)):
 		print('note: a skill is installed more than once; `auto-optimize list` '
 			'shows where', file=sys.stderr)
 
@@ -303,9 +320,9 @@ def uninstall(args):
 # Finding every copy Claude Code would load
 ###
 
-def project_dirs(start=None):
-	"""`.claude/skills` in `start` and each parent up to the git repository's
-	top, the folders Claude Code reads project skills from."""
+def project_dirs(start=None, client='claude'):
+	"""Client project skills folders in `start` and each parent up to the git
+	repository's top (`.claude/skills` or `.agents/skills`)."""
 
 	start = os.path.abspath(start or os.getcwd())
 	top = subprocess.run(['git', '-C', start, 'rev-parse', '--show-toplevel'],
@@ -313,10 +330,11 @@ def project_dirs(start=None):
 	top = os.path.abspath(top.stdout.strip()) if top and top.returncode == 0 \
 		else start
 
+	rel = project_skills_rel(client)
 	out, here = [], start
 
 	while True:
-		out.append(os.path.join(here, '.claude', 'skills'))
+		out.append(os.path.join(here, *rel))
 		parent = os.path.dirname(here)
 		if here == top or parent == here or not here.startswith(top):
 			break
@@ -325,12 +343,23 @@ def project_dirs(start=None):
 	return out
 
 
-def plugin_installs():
-	"""[(scope, install path)] for the auto-optimize plugin, from Claude
-	Code's record of installed plugins."""
+def plugin_installs(client='claude'):
+	"""[(scope, install path)] for installed plugins providing auto-optimize."""
+
+	if client == 'antigravity':
+		found = []
+		plugins_root = os.path.join(config_dir('antigravity'), 'plugins')
+		if os.path.isdir(plugins_root):
+			for entry in sorted(os.listdir(plugins_root)):
+				root = os.path.join(plugins_root, entry)
+				manifest = os.path.join(root, 'plugin.json')
+				if os.path.isfile(manifest) and os.path.isdir(os.path.join(
+						root, 'skills')):
+					found.append(('user', root))
+		return found
 
 	root = os.environ.get('CLAUDE_CODE_PLUGIN_CACHE_DIR') or os.path.join(
-		config_dir(), 'plugins')
+		config_dir('claude'), 'plugins')
 
 	try:
 		with open(os.path.join(root, 'installed_plugins.json')) as handle:
@@ -349,15 +378,15 @@ def plugin_installs():
 		and entry.get('installPath')]
 
 
-def installations(start=None):
-	"""Every auto-optimize-* skill Claude Code would load from here: dicts
+def installations(start=None, client='claude'):
+	"""Every auto-optimize-* skill the client would load from here: dicts
 	of name, version, scope, mode and path."""
 
 	found, seen = [], set()
 	shipped = set(bundled_skills())
-	user = user_skills_dir()
-	places = [('user', user)] + [('project', d) for d in project_dirs(start)
-		if os.path.abspath(d) != os.path.abspath(user)]
+	user = user_skills_dir(client)
+	places = [('user', user)] + [('project', d) for d in project_dirs(start,
+		client=client) if os.path.abspath(d) != os.path.abspath(user)]
 
 	for scope, folder in places:
 		if not os.path.isdir(folder):
@@ -395,16 +424,20 @@ def installations(start=None):
 				'mode': {'copy': 'copy', 'link': 'symlink'}.get(kind,
 					'not installed by auto-optimize'), 'path': path})
 
-	for scope, root in plugin_installs():
+	for scope, root in plugin_installs(client=client):
 		folder = os.path.join(root, 'skills')
 
 		for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+			if client == 'antigravity' and name not in shipped:
+				continue
 			path = os.path.join(folder, name)
 
 			if os.path.isfile(os.path.join(path, 'SKILL.md')):
+				mode = ('plugin ' + os.path.basename(root)
+					if client == 'antigravity' else 'plugin ' + PLUGIN_ID)
 				found.append({'name': frontmatter_name(path) or name,
 					'version': skill_version(path), 'scope': scope,
-					'mode': 'plugin ' + PLUGIN_ID, 'path': path})
+					'mode': mode, 'path': path})
 
 	return found
 
@@ -427,7 +460,8 @@ def duplicates(found):
 
 
 def list_command(args):
-	found = installations()
+	client = getattr(args, 'client', 'claude')
+	found = installations(client=client)
 
 	if not found:
 		print('no auto-optimize skill is installed for {}'.format(os.getcwd()))
@@ -446,15 +480,15 @@ def list_command(args):
 		print(note)
 
 	for name in duplicates(found):
-		print('\nnote: {} is installed more than once. Claude Code loads every '
-			'copy and their descriptions compete for the same requests; keep '
-			'one (`auto-optimize uninstall`, or `claude plugin uninstall {}`)'
-			.format(name, PLUGIN_ID))
+		print('\nnote: {} is installed more than once; keep one '
+			'(`auto-optimize uninstall --client {}`, or remove the duplicate '
+			'plugin)'.format(name, client))
 
 	return 0
 
 
 def path_command(args):
+	client = getattr(args, 'client', 'claude')
 	skills = bundled_skills()
 
 	if args.skill:
@@ -469,13 +503,13 @@ def path_command(args):
 		print(skills[name])
 		return 0
 
-	for item in installations():
+	for item in installations(client=client):
 		if item['name'] == name:
 			print(item['path'])
 			return 0
 
-	print('{} is not installed; `auto-optimize install {}`'.format(name,
-		name[len(PREFIX):]), file=sys.stderr)
+	print('{} is not installed; `auto-optimize install --client {} {}`'.format(
+		name, client, name[len(PREFIX):]), file=sys.stderr)
 
 	return 1
 
@@ -518,6 +552,7 @@ def doctor(args):
 	"""Check what the skill needs, in the python3 the skill runs (the one
 	on PATH, not this installer's), and every installed copy."""
 
+	client = getattr(args, 'client', 'claude')
 	problems, lines = 0, []
 
 	def report(ok, text, required=True):
@@ -526,8 +561,12 @@ def doctor(args):
 		lines.append('{:<9}{}'.format('ok' if ok else 'MISSING' if required
 			else 'optional', text))
 
-	report(sys.platform.startswith('linux'), 'Linux (this is {}); the '
-		'scripts read /proc and take file locks'.format(sys.platform))
+	supported_os = sys.platform.startswith('linux') or sys.platform == 'darwin'
+	os_note = ('native Mach CPU sampler + fcntl.flock'
+		if sys.platform == 'darwin' else
+		'/proc + fcntl.flock')
+	report(supported_os, 'Linux or macOS (this is {}); {}'.format(
+		sys.platform, os_note))
 
 	python3 = skill_python3()
 	code, out = run([python3, '-c', 'import sys; print("%d.%d.%d" % '
@@ -543,6 +582,13 @@ def doctor(args):
 		report(bool(where), '{} ({}): {}'.format(tool, why, where or
 			'not found'))
 
+	if sys.platform == 'darwin':
+		tp = shutil.which('taskpolicy') or (
+			'/usr/sbin/taskpolicy' if os.path.exists('/usr/sbin/taskpolicy')
+			else None)
+		report(bool(tp), 'taskpolicy (pins Apple Silicon CPU benchmarks to '
+			'P-cores): {}'.format(tp or 'not found'), required=False)
+
 	missing = []
 
 	if version:
@@ -555,15 +601,22 @@ def doctor(args):
 			if code != 0:
 				missing.append(package)
 
-	claude = shutil.which('claude')
-	report(bool(claude), 'Claude Code (`claude`): {}'.format(claude or
-		'not on PATH'), required=False)
+	if client == 'antigravity':
+		agy = shutil.which('agy')
+		report(bool(agy), 'Antigravity CLI (`agy`): {}'.format(agy or
+			'not on PATH (optional when using Antigravity app/IDE)'),
+			required=False)
+	else:
+		claude = shutil.which('claude')
+		report(bool(claude), 'Claude Code (`claude`): {}'.format(claude or
+			'not on PATH'), required=False)
 
-	found = installations()
+	found = installations(client=client)
 	current = [item for item in found if not item.get('legacy')]
 	report(bool(current), 'installed skills: {}'.format(', '.join(
 		'{} ({}, {})'.format(item['name'], item['scope'], item['mode'])
-		for item in current) or 'none; `auto-optimize install`'))
+		for item in current) or 'none; `auto-optimize install --client {}`'
+		.format(client)))
 
 	print('\n'.join(lines))
 
@@ -593,14 +646,21 @@ def parser():
 	commands = top.add_subparsers(dest='command', metavar='COMMAND')
 	commands.required = True
 
+	def add_client(sub):
+		sub.add_argument('--client', choices=('claude', 'antigravity'),
+			default='claude', help='target agent client: antigravity '
+			'(~/.gemini/config/skills & .agents/skills) or claude '
+			'(~/.claude/skills & .claude/skills; default)')
+
 	def where(sub, verb):
+		add_client(sub)
 		group = sub.add_mutually_exclusive_group()
 		group.add_argument('--project', nargs='?', const='.', metavar='DIR',
-			help='{} the project skills folder, DIR/.claude/skills (DIR '
-			'defaults to the current directory)'.format(verb))
+			help='{} the project skills folder, DIR/.agents/skills '
+			'(antigravity) or DIR/.claude/skills (claude)'.format(verb))
 		group.add_argument('-d', '--directory', metavar='DIR',
-			help='{} DIR/<skill> instead of ~/.claude/skills/<skill>'.format(
-				verb))
+			help='{} DIR/<skill> instead of the client user skills '
+			'folder'.format(verb))
 		sub.add_argument('-f', '--force', action='store_true',
 			help='replace or remove a folder this installer did not create')
 
@@ -619,19 +679,22 @@ def parser():
 	where(two, 'remove from')
 	two.set_defaults(func=uninstall)
 
-	three = commands.add_parser('list', help='every installed copy Claude '
-		'Code would load from here: user, project and plugin')
+	three = commands.add_parser('list', help='every installed copy the client '
+		'would load from here: user, project and plugin')
+	add_client(three)
 	three.set_defaults(func=list_command)
 
 	four = commands.add_parser('path', help='the folder of an installed '
-		'skill, e.g. AO="$(auto-optimize path)/scripts"')
+		'skill, e.g. AO="$(auto-optimize path --client antigravity)/scripts"')
 	four.add_argument('skill', nargs='?', metavar='SKILL')
+	add_client(four)
 	four.add_argument('--bundled', action='store_true', help='the copy '
 		'inside this package instead')
 	four.set_defaults(func=path_command)
 
-	five = commands.add_parser('doctor', help='check python3, git, tar, the '
-		'dashboard\'s optional modules and the installed copies')
+	five = commands.add_parser('doctor', help='check Linux/macOS, python3, '
+		'git, tar, the dashboard\'s optional modules and the installed copies')
+	add_client(five)
 	five.set_defaults(func=doctor)
 
 	return top

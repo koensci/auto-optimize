@@ -24,7 +24,10 @@ together, as your prompt lists.
 3. From stage S2 on, your prompt's *Settled since the last stage*: what became
    of each iteration, and its README's *What to try next*, which becomes
    ideas. Read a README's *Notes and failures* only for an idea you build
-   on.
+   on. If your prompt notes a plateau or profile-drift trigger and untried
+   ideas remain from earlier stages in `ideas.md`, check them against the
+   current root's profile and note any whose premise is now obsolete in item 3
+   of your report so the orchestrator can drop them (`autoopt.py drop`).
 4. The code, read only, starting from what one run calls: your prompt's
    *What one run does* line, and the harness (repository mode:
    `autooptimize/harness/`; plain mode: the benchmark in the baseline's
@@ -100,8 +103,10 @@ Exactly this, and nothing more:
 1. The number of ideas per category.
 2. The three you would brief first, one line each.
 3. At most two sentences: a ledger entry or README premise you found false
-   first, then anything else the agent that spawned you must know: the main
-   session at S1, the orchestrator from S2 on.
+   first, then any stale untried earlier-stage lines in `ideas.md` to drop
+   (when S2+ ran on a plateau or shifted root) and anything else the agent
+   that spawned you must know: the main session at S1, the orchestrator from
+   S2 on.
 
 If writing a file was refused, return the idea lines in your report instead:
 the agent that spawned you writes them to the stage's file and closes the

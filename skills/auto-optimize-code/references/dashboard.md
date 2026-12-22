@@ -31,7 +31,7 @@ by that call. Report the pid it prints and how to see the page:
 |---|---|
 | JupyterLab serving the search's directory | open the notebook path it printed and run its one cell; right-click the output → **Create New View for Output** gives it a panel of its own |
 | JupyterLab, but the search is outside the directory it serves | re-run with `-o` under the served root (below); the publisher is not disturbed |
-| no JupyterLab | `autoopt.py status $WORK` in a terminal, and `--export` for a static HTML file of the page (*Managing publishers*) |
+| no JupyterLab | `autoopt.py status $WORK` in a terminal, and a static HTML snapshot via `uv run --with plotly --with psutil python3 $DASH/autoopt_monitor.py $WORK/autooptimize --export $WORK/dashboard.html && open $WORK/dashboard.html` (or bare `python3` where `plotly` and `psutil` are installed) (*Managing publishers*) |
 
 Re-running `--start` is safe, so re-run it whenever unsure: on the same
 interval it prints `already running` and the existing pid, in whatever
@@ -123,7 +123,12 @@ python3 $DASH/autoopt_monitor.py $WORK/autooptimize --start --interval 120
 python3 $DASH/autoopt_monitor.py $WORK/autooptimize --start --out <dir under the served root>
 python3 $DASH/autoopt_monitor.py --status [$WORK/autooptimize]   # pid, search, out dir; tab-separated
 python3 $DASH/autoopt_monitor.py $WORK/autooptimize --stop       # every publisher of this search
-python3 $DASH/autoopt_monitor.py $WORK/autooptimize --export out.html
+python3 $DASH/autoopt_monitor.py $WORK/autooptimize --export $WORK/dashboard.html
+
+# Where system python3 lacks plotly / psutil (e.g. macOS with uv):
+uv run --with plotly --with psutil python3 $DASH/autoopt_monitor.py \
+  $WORK/autooptimize --export $WORK/dashboard.html \
+  && open $WORK/dashboard.html
 ```
 
 A publisher outlives the notebook kernel. `autoopt.py end` writes
@@ -176,9 +181,9 @@ the next poll plus a re-run of the cell.
 | `has no config.json` | pointed at something other than a search's `autooptimize/` or the directory holding it |
 | Empty, but the directory is right | no iteration has a `result.json` yet; in-flight ones are the hollow diamonds on the floor |
 | Numbers from another search | a publisher of another search held that output directory. `show()` replaces it and says so; `--status` shows which search each watches |
-| Charts replaced by "Plotly failed to load" | plotly is not installed where the publisher runs: `pip install plotly` |
-| `error: --export inlines plotly.min.js …` | the same, for `--export` |
-| Host summary or process table says psutil is not installed | `pip install psutil`. Without `/proc` (macOS), psutil is also the only way `--status` finds publishers |
+| Charts replaced by "Plotly failed to load" | plotly is not installed where the publisher runs: run with `uv run --with plotly --with psutil python3 ...` or `pip install plotly` |
+| `error: --export inlines plotly.min.js …` | the same, for `--export`: use `uv run --with plotly --with psutil python3 $DASH/autoopt_monitor.py $WORK/autooptimize --export $WORK/dashboard.html` |
+| Host summary or process table says psutil is not installed | run with `uv run --with plotly --with psutil python3 ...` or `pip install psutil`. Without `/proc` (macOS), psutil is also the only way `--status` finds publishers |
 | GPU cards dimmed, **GPU reading N old: nvidia-smi is slow or failing** | the GPU query (NVML, or nvidia-smi where NVML will not load) has not answered for that long; the cards are its last answer. `time nvidia-smi` on the host. Publishers share one query, so many searches do not slow it |
 | A timed GPU call is sometimes 0.2-2 s slower, the delay in its first allocations after `torch.cuda.empty_cache()` | each new nvidia-smi process stalls cudaMalloc in every CUDA process on the host while it starts. The publishers read through NVML and share one sample, so they start none; look for anything else on the host that runs nvidia-smi on a timer or on every command |
 | GPU cards vanish and return, the notebook jumps, `--status` lists several pids for one search | several publishers write one search's payload. Re-run the cell or `--start`: it stops the extra writers |

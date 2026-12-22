@@ -94,6 +94,9 @@ def main(argv=None):
 	parser.add_argument('--run-timeout', type=float, help='seconds after '
 		'which a recorded run is killed (default: ten times that side\'s '
 		'unrecorded run, plus 60)')
+	parser.add_argument('--skip-warmup', action='store_true', help='skip the '
+		'two unrecorded warmup runs (use when caches/binaries are already '
+		'warm, e.g. on a second thread-count pass); prices from pair 1')
 	parser.add_argument('--json', action='store_true')
 	args = parser.parse_args(argv)
 
@@ -110,28 +113,32 @@ def main(argv=None):
 	log = open(args.log, 'a') if args.log else None
 
 	warm = {}
+	cap_timeout = args.cap_hours * 3600 if args.cap_hours else None
 
-	for side in ('a', 'b'):                       # fill both caches, not counted
-		start = time.time()
-		run_once(args, side, sides[side], args.cap_hours * 3600 if
-			args.cap_hours else None)
-		warm[side] = time.time() - start
+	if not args.skip_warmup:
+		for side in ('a', 'b'):                       # fill both caches, not counted
+			start = time.time()
+			run_once(args, side, sides[side], cap_timeout)
+			warm[side] = time.time() - start
 
-	pair, least, most = price(warm, args.min_pairs, args.max_pairs)
-	line = ('priced: a pair is about {:.0f} s (a {:.0f} s, b {:.0f} s); {} to '
-		'{} pairs take {:.2f} to {:.2f} h'.format(pair, warm['a'], warm['b'],
-		args.min_pairs, args.max_pairs, least, most))
+		pair, least, most = price(warm, args.min_pairs, args.max_pairs)
+		line = ('priced: a pair is about {:.0f} s (a {:.0f} s, b {:.0f} s); {} to '
+			'{} pairs take {:.2f} to {:.2f} h'.format(pair, warm['a'], warm['b'],
+			args.min_pairs, args.max_pairs, least, most))
 
-	if log:
-		log.write(line + '\n')
-		log.flush()
+		if log:
+			log.write(line + '\n')
+			log.flush()
 
-	if args.cap_hours and least > args.cap_hours:
-		print('over the cap of {:g} h: {}'.format(args.cap_hours, line),
-			file=sys.stderr)
-		return 3
+		if args.cap_hours and least > args.cap_hours:
+			print('over the cap of {:g} h: {}'.format(args.cap_hours, line),
+				file=sys.stderr)
+			return 3
 
-	limit = {side: args.run_timeout or 10 * warm[side] + 60 for side in warm}
+		limit = {side: args.run_timeout or 10 * warm[side] + 60 for side in warm}
+	else:
+		limit = {'a': args.run_timeout or cap_timeout,
+			'b': args.run_timeout or cap_timeout}
 
 	diffs, p, stopped = [], 1.0, 'max-pairs'
 
@@ -140,12 +147,32 @@ def main(argv=None):
 		seconds = {}
 
 		for side in order:
+			start = time.time()
 			seconds[side] = run_once(args, side, sides[side], limit[side])
+			if args.skip_warmup and index == 0:
+				warm[side] = time.time() - start
 
 			if log:
 				log.write('pair {} {} {:.9g}\n'.format(index + 1, side,
 					seconds[side]))
 				log.flush()
+
+		if args.skip_warmup and index == 0:
+			pair, least, most = price(warm, args.min_pairs, args.max_pairs)
+			line = ('priced (from pair 1): a pair is about {:.0f} s (a {:.0f} s, '
+				'b {:.0f} s); {} to {} pairs take {:.2f} to {:.2f} h'.format(
+				pair, warm['a'], warm['b'], args.min_pairs, args.max_pairs,
+				least, most))
+			if log:
+				log.write(line + '\n')
+				log.flush()
+			if args.cap_hours and least > args.cap_hours:
+				if log:
+					log.close()
+				print('over the cap of {:g} h: {}'.format(args.cap_hours, line),
+					file=sys.stderr)
+				return 3
+			limit = {side: args.run_timeout or 10 * warm[side] + 60 for side in warm}
 
 		diffs.append(seconds['b'] - seconds['a'])
 		better = [d < 0 if args.direction == 'min' else d > 0 for d in diffs]

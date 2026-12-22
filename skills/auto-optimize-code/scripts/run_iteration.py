@@ -998,22 +998,37 @@ def main(argv=None):
 	if already < confirm:
 		check_lease(config)
 
-	# The baseline sets the frontier and the noise band: measured beside
-	# another job, it makes every later iteration look like a win once that
-	# job ends. This never refuses: whether to measure a CPU benchmark under
-	# load is the user's call, asked before this runs (`autoopt.py busy`);
-	# what was busy is recorded.
+	# Check CPU quietness before starting timed runs on any CPU benchmark
+	# (not only baseline A0): if background jobs are saturating CPUs, wait
+	# briefly (up to AUTOOPT_BUSY_WAIT_SECS, default 120s for non-baseline
+	# runs, 0s for A0 where the user chooses) and record whatever was busy.
 	busy_at_start = []
-	if (meta['id'] == 0 and already < confirm and not config.get('gpu', True)
+	if (already < confirm and not config.get('gpu', True)
 			and not os.environ.get('AUTOOPT_SKIP_QUIET_CHECK')):
-		busy_at_start = [{'pid': pid, 'user': user, 'percent': round(percent),
-			'command': command} for pid, user, percent, command in
-			autoopt.busy_processes(root)]
-		if busy_at_start:
-			print('  the machine is busy: {}. The baseline is measured under '
-				'this load: say so in A0\'s README and the ledger '
-				'(references/step2-baseline.md, *Check the machine is quiet*)'
-				.format(autoopt.busy_words(busy_at_start[:8])), flush=True)
+		wait_cap = float(os.environ.get('AUTOOPT_BUSY_WAIT_SECS',
+			'0' if meta['id'] == 0 else '120'))
+		wait_deadline = time.monotonic() + max(0.0, wait_cap)
+		while True:
+			busy_at_start = [{'pid': pid, 'user': user, 'percent': round(percent),
+				'command': command} for pid, user, percent, command in
+				autoopt.busy_processes(root)]
+			if not busy_at_start:
+				break
+			if time.monotonic() >= wait_deadline:
+				if meta['id'] == 0:
+					print('  the machine is busy: {}. The baseline is measured under '
+						'this load: say so in A0\'s README and the ledger '
+						'(references/step2-baseline.md, *Check the machine is quiet*)'
+						.format(autoopt.busy_words(busy_at_start[:8])), flush=True)
+				else:
+					print('  warning: machine still busy after {:.0f}s wait: {}'
+						.format(wait_cap, autoopt.busy_words(busy_at_start[:8])),
+						flush=True)
+				break
+			rem = max(0.0, wait_deadline - time.monotonic())
+			print('  machine is busy ({}); waiting 10s for quiet ({:.0f}s left)...'
+				.format(autoopt.busy_words(busy_at_start[:4]), rem), flush=True)
+			time.sleep(min(10.0, rem))
 
 	records, failures = [], []
 	stage = 'screen'

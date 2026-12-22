@@ -414,13 +414,22 @@ CHECKS = {'compare': 'check_compare', 'time': 'check_one',
 REQUIRED_PLACEHOLDERS = {'check_compare': ('src', 'reference'),
 	'check_one': ('src',), 'check_profile': ('src',)}
 
-SUBAGENT_MODELS = ('opus', 'sonnet', 'haiku', 'fable')
+SUBAGENT_MODELS = ('inherit', 'pro', 'flash', 'flash_lite',
+	'opus', 'sonnet', 'haiku', 'fable')
+DEFAULT_SUBAGENT_MODEL = 'inherit'
 
 # Who promotes in tree mode: the runner, on the default keep rule (auto), or
 # the orchestrator, for a keep rule the user wrote in their own words.
 PROMOTE_MODES = ('auto', 'orchestrator')
 # Untried ideas below which the next idea-miner stage is called for.
 MIN_UNTRIED = 2
+# Consecutive non-promoted iterations on the current root (since the last
+# mine) that trigger a fresh idea-miner stage against the current profile.
+PLATEAU_MISSES = 3
+# Relative objective improvement (fraction) or stacked promotion count since
+# the last mine that marks the prior stage's profile/gains stale.
+MIN_SHIFT_FRAC = 0.25
+MIN_SHIFT_PROMOTIONS = 3
 
 
 def fill(template, **values):
@@ -1619,9 +1628,10 @@ def init(args):
 		# set when `init` ran, or those given with --build-env.
 		'build_env': build_env_from(args.build_env),
 		'after': after_from(args.after),
-		# Where `init` ran and the Claude Code session that ran it, so
-		# `tokens` reads only that session's project folder of transcripts.
+		# Where `init` ran and the session that ran it, so `tokens` can
+		# scope transcript lookup when available.
 		'origin': {'cwd': os.getcwd(), 'session': os.environ.get(
+			'AGY_CONVERSATION_ID') or os.environ.get(
 			'CLAUDE_CODE_SESSION_ID')},
 	}
 
@@ -1792,7 +1802,7 @@ unanswered. Mark an answer the user did not give yourself as
 
 ## The interview
 
-- Asked on: TODO (the date, and how: the AskUserQuestion calls, or "in the
+- Asked on: TODO (the date, and how: the ask_question calls, or "in the
   request", quoting it)
 - Kind of search: TODO (algorithm implementation; repository or plain mode)
 - New unit tests: TODO ("n/a: plain mode"; or no; or yes, for the optimized
@@ -1886,8 +1896,8 @@ old entry through as it appends.
 	os.path.join('tools', 'README.md'): """# Shared tools
 
 Helpers later iterations reuse. None of them is the harness, and none
-changes a measurement. Add a row under a lock: `flock <this file> -c 'cat
->> <this file>' < <your row>`. Checkers are listed in checkers/README.md.
+changes a measurement. Add a row under a lock (portable via Python `fcntl.flock`,
+or on Linux `flock <this file> -c 'cat >> <this file>' < <your row>`). Checkers are listed in checkers/README.md.
 
 | Tool | What it does | Typical use | Measured cost |
 |---|---|---|---|
@@ -2562,6 +2572,106 @@ def stage_append(root, stage):
 	return done
 
 
+def remine_reason(root, config, state, untried=None):
+	"""Return `(kind, message)` when the search should open a fresh idea-miner
+	stage, or `(None, None)` when the current queue is still fresh.
+
+	Triggers (in priority order):
+	- `low`: fewer than `MIN_UNTRIED` untried ideas remain.
+	- `plateau`: `PLATEAU_MISSES` consecutive non-promoted iterations settled
+	  on the current root since the last mine (at most once per root so a true
+	  plateau ends via `stalled` rather than spinning stages forever).
+	- `drift`: the root improved by >= `MIN_SHIFT_FRAC` or >= `MIN_SHIFT_PROMOTIONS`
+	  promotions since the last stage was mined (and no stage has yet been
+	  mined on the current root).
+	"""
+
+	if untried is None:
+		untried, _ = idea_counts(root)
+
+	mining = state.get('mining') or {}
+	done = mining.get('done') or 0
+
+	if untried < MIN_UNTRIED:
+		return 'low', 'fewer than {} untried ideas'.format(MIN_UNTRIED)
+
+	if done < 1:
+		return None, None
+
+	current_root = state.get('root', 0) or 0
+	root_at_mine = mining.get('root_at_mine')
+	if root_at_mine is None:
+		root_at_mine = 0
+	mined_on_roots = set(mining.get('mined_on_roots') or [root_at_mine])
+	plateau_mined = set(mining.get('plateau_mined_roots') or [])
+
+	# 1. Plateau check: consecutive non-promoted settled iterations on the
+	# current root since the last mine (skipping controls & infra errors).
+	seen_max = max(mining.get('seen') or [0])
+	cutoff = max(current_root, seen_max)
+	misses = []
+	for res in sorted(all_results(root), key=lambda r: r.get('id', 0)):
+		rid = res.get('id', 0)
+		if rid <= cutoff:
+			continue
+		meta = load_meta(root, rid) or {}
+		if meta.get('control'):
+			continue
+		if res.get('status') == 'error':
+			continue
+		if (res.get('keep') or {}).get('promoted'):
+			misses.clear()
+			continue
+		misses.append(rid)
+
+	if len(misses) >= PLATEAU_MISSES and current_root not in plateau_mined:
+		return (
+			'plateau',
+			'plateau ({} consecutive non-promoted iteration(s) on {} since '
+			'S{} mined on {})'.format(
+				len(misses), label(root, current_root), done,
+				label(root, root_at_mine),
+			),
+		)
+
+	# 2. Profile-drift check: root moved substantially since the last mine and
+	# no stage has been mined against the current root yet.
+	if current_root != root_at_mine and current_root not in mined_on_roots:
+		chain_now = in_root(root, current_root)
+		chain_old = in_root(root, root_at_mine)
+		promos_since = max(0, len(chain_now) - len(chain_old))
+
+		old_val = mining.get('root_value_at_mine')
+		if old_val is None:
+			old_val = ((load_result(root, root_at_mine) or {}).get(
+				'objective') or {}).get('median')
+		cur_val = ((load_result(root, current_root) or {}).get(
+			'objective') or {}).get('median')
+
+		shift_frac = None
+		if (old_val is not None and cur_val is not None
+				and abs(old_val) > 0):
+			direction = (config.get('objective') or {}).get('direction', 'min')
+			if direction == 'max':
+				shift_frac = (cur_val - old_val) / abs(old_val)
+			else:
+				shift_frac = (old_val - cur_val) / abs(old_val)
+
+		if ((shift_frac is not None and shift_frac >= MIN_SHIFT_FRAC)
+				or promos_since >= MIN_SHIFT_PROMOTIONS):
+			pct = '{:.1f}%'.format(100.0 * shift_frac) if shift_frac is not None else 'n/a'
+			return (
+				'drift',
+				'profile drift ({} improved {} / {} promotion(s) since S{} '
+				'mined on {})'.format(
+					label(root, current_root), pct, promos_since, done,
+					label(root, root_at_mine),
+				),
+			)
+
+	return None, None
+
+
 def mine(args):
 	"""Open a stage of the idea miner and print its prompt, or, with
 	`--done`, append the stage's ideas and ledger entries and close it. One
@@ -2636,9 +2746,24 @@ def mine(args):
 		settled = sorted(r['id'] for r in all_results(root))
 		seen = set(mining.get('seen') or [])
 		fresh = [identifier for identifier in settled if identifier not in seen]
+		reviewed = state.get('root', 0) or 0
+		root_val = ((load_result(root, reviewed) or {}).get(
+			'objective') or {}).get('median')
+		trigger_kind, trigger_msg = remine_reason(root, config, state)
 		mining['stage'] += 1
 		mining['started'] = now()
 		mining['seen'] = settled
+		mining['root_at_mine'] = reviewed
+		mining['root_value_at_mine'] = root_val
+		mining['mined_on_roots'] = sorted(
+			set(mining.get('mined_on_roots') or []) | {reviewed}
+		)
+		if trigger_kind == 'plateau':
+			mining['plateau_mined_roots'] = sorted(
+				set(mining.get('plateau_mined_roots') or []) | {reviewed}
+			)
+		if trigger_msg:
+			mining['trigger'] = trigger_msg
 		save_state(root, state)
 		stage = mining['stage']
 
@@ -2683,6 +2808,21 @@ def mine(args):
 		'- ideas.md now holds {} untried and {} tried idea(s). One iteration '
 			'runs at a time: write at least {} ideas, more when the code '
 			'holds them.'.format(untried, tried, 2)]
+
+	if stage > 1:
+		trig = (state.get('mining') or {}).get('trigger')
+		if trig:
+			lines.append('- Stage trigger: {}.'.format(trig))
+		if untried > 0:
+			lines.append(
+				'- Stale-idea check: review the {} untried idea(s) from earlier '
+				'stages in `ideas.md` against {}\'s current profile. In your '
+				'report, list any whose premise is now obsolete so the '
+				'orchestrator can drop them with `autoopt.py drop` (`brief '
+				'--next` already prioritizes your new S{} ideas first).'.format(
+					untried, label(root, reviewed), stage
+				)
+			)
 
 	settled_lines = []
 	chain = in_root(root, reviewed)
@@ -2998,7 +3138,7 @@ def loop(args):
 			'back only for one there is not',
 		'- a message from the main session that says to stop.',
 		'', '## Messages from the main session', '',
-		'The main session may message you (SendMessage) with a rule or a '
+		'The main session may message you (send_message) with a rule or a '
 		'setting the user gave. It has recorded it (`config --set ... '
 		'--reason`, or *Rules added during the search* in `spec.md`): apply it '
 		'from your next brief on, and say so in your report.',
@@ -3328,7 +3468,7 @@ def setup(args):
 		'the protocol.', root=root)
 
 	if args.answer:
-		print('Send this to the setup subagent that asked (SendMessage):\n\n'
+		print('Send this to the setup subagent that asked (send_message):\n\n'
 			'The user answered your question ("{}"): "{}". It is recorded in '
 			'spec.md; go on from where you stopped.\n\nIf it is gone, spawn a '
 			'new subagent with this prompt instead:\n'.format(
@@ -3424,7 +3564,62 @@ def tree_changes(left, right):
 REFERENCE_ASSIGNMENT = re.compile(r"""AUTOOPT_REF=('[^']*'|"[^"]*"|\S+)""")
 
 
-def start_run(config, cwd, src, iteration, out, seed, reference):
+def _existing_a0_cache(root):
+	"""Return the newest non-empty commit cache under `iterations/0/cache/`,
+	or None. Used to copy-on-write seed setup/prove/width/seeding caches so
+	compiled toolchains (e.g. Cargo) do incremental rebuilds instead of cold
+	ones."""
+
+	base = os.path.join(iteration_dir(root, 0), 'cache')
+	if not os.path.isdir(base):
+		return None
+	candidates = []
+	for name in os.listdir(base):
+		if name == 'seedcheck':
+			continue
+		path = os.path.join(base, name)
+		if os.path.isdir(path) and os.listdir(path):
+			try:
+				mtime = os.path.getmtime(path)
+			except OSError:
+				mtime = 0.0
+			candidates.append((mtime, path))
+	if not candidates:
+		return None
+	candidates.sort(reverse=True)
+	return candidates[0][1]
+
+
+def _clone_cache(src_cache, dst_cache):
+	"""Populate an empty `dst_cache` from `src_cache` using an instant
+	copy-on-write clone (`cp -cR` on macOS APFS, `cp -a --reflink=always` on
+	Linux btrfs/xfs). Returns True on success, False if CoW cloning is not
+	supported or `src_cache` is empty (caller falls back to a fresh cache)."""
+
+	if not src_cache or not os.path.isdir(src_cache) or not os.listdir(src_cache):
+		return False
+	if os.path.abspath(src_cache) == os.path.abspath(dst_cache):
+		return True
+	if os.path.isdir(dst_cache) and os.listdir(dst_cache):
+		return False
+	os.makedirs(dst_cache, exist_ok=True)
+	cmd = (['cp', '-cR', os.path.join(src_cache, '.'), dst_cache]
+		if sys.platform == 'darwin' else
+		['cp', '-a', '--reflink=always', os.path.join(src_cache, '.'), dst_cache])
+	try:
+		done = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+			stderr=subprocess.DEVNULL)
+		if done.returncode == 0:
+			return True
+	except OSError:
+		pass
+	# Remove any partial files if CoW clone failed so caller starts clean.
+	shutil.rmtree(dst_cache, ignore_errors=True)
+	os.makedirs(dst_cache, exist_ok=True)
+	return False
+
+
+def start_run(config, cwd, src, iteration, out, seed, reference, cache=None):
 	"""Start one run of the search's command as the runner makes it, in the
 	background, with the gate's reference in `reference` instead of the
 	search's, in the environment and in the command; returns the process."""
@@ -3432,12 +3627,13 @@ def start_run(config, cwd, src, iteration, out, seed, reference):
 	os.makedirs(out, exist_ok=True)
 	# The runner's cache_dir() creates {cache}; a command that writes into it
 	# (a build log, a lock) fails here unless it exists too.
-	os.makedirs(os.path.join(out, 'cache'), exist_ok=True)
+	cache_dir = cache or os.path.join(out, 'cache')
+	os.makedirs(cache_dir, exist_ok=True)
 	line = fill(config['command'], seed=seed, out=out, out_abs=out,
-		iteration=iteration, src=src, cache=os.path.join(out, 'cache'))
+		iteration=iteration, src=src, cache=cache_dir)
 	line = REFERENCE_ASSIGNMENT.sub(lambda match: 'AUTOOPT_REF=' + shlex.quote(
 		reference), line)
-	env = dict(os.environ, AUTOOPT_REF=reference)
+	env = dict(os.environ, AUTOOPT_REF=reference, AUTOOPT_CACHE=cache_dir)
 	log = open(os.path.join(out, 'log.txt'), 'w')
 	log.write('$ {}\n\n'.format(line))
 	log.flush()
@@ -3558,9 +3754,12 @@ def prove_gates(root, config, args):
 	seed = config.get('seed_base', 0)
 	zero = iteration_dir(root, 0)
 
+	out_base = os.path.join(folder, 'out-base')
+	base_cache = os.path.join(out_base, 'cache')
+	_clone_cache(_existing_a0_cache(root), base_cache)
 	reference, error = finish_run(start_run(config, zero, checkout_dir(root, 0,
-		config), zero, os.path.join(folder, 'out-base'), seed, folder), config,
-		os.path.join(folder, 'out-base'))
+		config), zero, out_base, seed, folder, cache=base_cache), config,
+		out_base)
 	if reference is None:
 		fail('A0 itself did not run: {}'.format(error))
 
@@ -3571,7 +3770,7 @@ def prove_gates(root, config, args):
 		os.makedirs(cached, exist_ok=True)
 		wrote = run_compare(dict(config, checks=dict(config.get('checks')
 			or {}, compare=compare)), base_tree, cached, os.path.join(folder,
-			'compare-base.log'), folder, write=True)
+			'compare-base.log'), folder, write=True, cache=base_cache)
 		if wrote['verdict'] != 'pass' or not os.listdir(cached):
 			fail('the compare could not cache A0\'s outputs ({}): see {}'.format(
 				wrote['summary'], wrote['log']))
@@ -3583,11 +3782,13 @@ def prove_gates(root, config, args):
 	for name in ['base'] + names:
 		tree = base_tree if name == 'base' else os.path.join(folder, name)
 		out = os.path.join(folder, 'out-' + name)
+		copy_cache = base_cache if name == 'base' else os.path.join(out, 'cache')
 		if name == 'base':
 			metrics, error = reference, None
 		else:
+			_clone_cache(base_cache, copy_cache)
 			metrics, error = finish_run(start_run(config, tree, tree, tree, out,
-				seed, folder), config, out)
+				seed, folder, cache=copy_cache), config, out)
 		gate_results = []
 		if metrics is not None:
 			for gate in config['gates']:
@@ -3605,7 +3806,7 @@ def prove_gates(root, config, args):
 		if compare:
 			done = run_compare(dict(config, checks=dict(config.get('checks')
 				or {}, compare=compare)), tree, cached, os.path.join(folder,
-				'compare-{}.log'.format(name)), folder)
+				'compare-{}.log'.format(name)), folder, cache=copy_cache)
 			if name == 'base' and done['verdict'] != 'pass':
 				fail('A0 does not pass against its own cached outputs ({}: {}); '
 					'see {}'.format(done['verdict'], done['summary'], done['log']))
@@ -3621,8 +3822,8 @@ def prove_gates(root, config, args):
 			with open(os.path.join(folder, 'time-{}.log'.format(name)),
 					'w') as out:
 				code, _ = run_shell(line, iteration_dir(root, 0), out, dict(
-					os.environ, AUTOOPT_REF=folder), config.get(
-						'timeout_seconds'))
+					os.environ, AUTOOPT_REF=folder, AUTOOPT_CACHE=copy_cache),
+					config.get('timeout_seconds'))
 			timed = '; time exit {}'.format(code)
 		rows.append('{:<10} {} file(s) changed; {}{}{}{}'.format(name, changed,
 			gates, '; compare ' + verdict if verdict else '', timed, landed))
@@ -3698,9 +3899,17 @@ def width_measure(root, args):
 			'"one run per GPU"`)')
 
 	plan = config.get('gpus_per_agent') or 1
-	counts = sorted({int(n) for n in args.counts.split(',')}) if args.counts \
-		else sorted({1, plan, 2 * plan} | {2 ** k for k in range(8)
+	plan_only = bool(getattr(args, 'plan_only', False))
+	if args.counts:
+		counts = sorted({int(n) for n in args.counts.split(',')})
+	elif plan_only:
+		counts = sorted({1, plan} | {2 ** k for k in range(8)
+			if 2 ** k <= plan})
+	else:
+		counts = sorted({1, plan, 2 * plan} | {2 ** k for k in range(8)
 			if 2 ** k <= 2 * plan})
+	reps = args.reps if args.reps is not None else (
+		1 if plan_only and counts == [1] else 2)
 	folder = work_path(os.path.dirname(root), 'width')
 	shutil.rmtree(folder, ignore_errors=True)
 	os.makedirs(folder)
@@ -3713,7 +3922,14 @@ def width_measure(root, args):
 	busy_at_start = ([] if os.environ.get('AUTOOPT_SKIP_QUIET_CHECK')
 		else busy_processes(root, seconds=1.0))
 
-	for rep in range(args.reps):
+	# Reuse one compiled build cache across all width runs on A0: n == 1 runs
+	# share it directly (populating it once on the first solo run if not
+	# already seeded from A0); n > 1 runs each get an isolated CoW clone so
+	# concurrent builds never contend on locks or recompile dependencies.
+	shared_cache = os.path.join(folder, 'shared-cache')
+	_clone_cache(_existing_a0_cache(root), shared_cache)
+
+	for rep in range(reps):
 		for n in counts:
 			# How idle the CPUs were just before these runs started.
 			machine = cpu_idle(0.2)
@@ -3722,10 +3938,18 @@ def width_measure(root, args):
 				for i in range(n)]
 			# A0's code writes the gate's reference; each run gets its own,
 			# so no run reads another's half-written one.
+			caches = []
 			for out in outs:
 				os.makedirs(os.path.join(out, 'reference'))
+				if n == 1:
+					caches.append(shared_cache)
+				else:
+					run_cache = os.path.join(out, 'cache')
+					_clone_cache(shared_cache, run_cache)
+					caches.append(run_cache)
 			started = [start_run(config, zero, src, zero, out, seed,
-				os.path.join(out, 'reference')) for out in outs]
+				os.path.join(out, 'reference'), cache=run_cache)
+				for out, run_cache in zip(outs, caches)]
 			values = []
 			for process, out in zip(started, outs):
 				metrics, error = finish_run(process, config, out)
@@ -3757,13 +3981,21 @@ def width_measure(root, args):
 		print('| {} | {} | {} | {} |'.format(n, span([row[0] for row in table[n]]),
 			span([row[1] for row in table[n]]), idle_span(table[n])))
 
-	line = ('{} concurrent run(s) at most (the plan runs {} at once): above '
-		'that the median or the slowest run passes the slowest run made alone, '
-		'{}, by more than the runs made alone spread, {}. {} repetitions per '
-		'count, measured {}, CPUs {}% idle before the runs'.format(supported,
-			plan, fmt(alone), fmt(tolerance), args.reps, time.strftime(
-				'%Y-%m-%d'), idle_span([row for rows in table.values()
-					for row in rows])))
+	if plan_only and counts == [1] and reps == 1:
+		line = ('1 concurrent run(s) at most (the plan runs {} at once; '
+			'--plan-only): single-run objective {}, 1 repetition, measured {}, '
+			'CPUs {}% idle before the run'.format(plan, fmt(alone),
+				time.strftime('%Y-%m-%d'), idle_span([row for rows in
+					table.values() for row in rows])))
+	else:
+		line = ('{} concurrent run(s) at most (the plan runs {} at once{}): '
+			'above that the median or the slowest run passes the slowest run '
+			'made alone, {}, by more than the runs made alone spread, {}. {} '
+			'repetitions per count, measured {}, CPUs {}% idle before the '
+			'runs'.format(supported, plan,
+				'; --plan-only' if plan_only else '', fmt(alone),
+				fmt(tolerance), reps, time.strftime('%Y-%m-%d'),
+				idle_span([row for rows in table.values() for row in rows])))
 	if busy_at_start:
 		line += ('; measured under load from {} process(es) outside the '
 			'search, so measure it again once the machine is quiet'.format(
@@ -3844,7 +4076,7 @@ def checks_fingerprint(root, config):
 	return digest.hexdigest()[:16]
 
 
-def run_compare(config, src, reference, log, cwd, write=False):
+def run_compare(config, src, reference, log, cwd, write=False, cache=None):
 	"""compare on one tree against the outputs cached in `reference`: 'pass'
 	on exit 0, 'differ' on 1, 'error' on anything else or a timeout, since a
 	check that crashed has measured nothing. With `write`, the script caches
@@ -3856,6 +4088,8 @@ def run_compare(config, src, reference, log, cwd, write=False):
 
 	if write:
 		env[REFERENCE_ENV] = '1'
+	if cache:
+		env['AUTOOPT_CACHE'] = cache
 
 	os.makedirs(os.path.dirname(log), exist_ok=True)
 
@@ -3973,7 +4207,8 @@ def check_compare(root, config, identifier, commit, fresh=False):
 	return record
 
 
-def run_paired(config, a, b, log, threads=None):
+def run_paired(config, a, b, log, threads=None, cmd=None, skip_warmup=False,
+		min_pairs=None, max_pairs=None, alpha=None):
 	"""paired.py on the task's timing probe; at `threads`, every common
 	thread-pool variable is set to it. A comparison that `after.
 	pair_cap_hours` would not hold is `over cap`, and one of whose runs was
@@ -3982,10 +4217,20 @@ def run_paired(config, a, b, log, threads=None):
 
 	after = dict(AFTER_DEFAULTS, **(config.get('after') or {}))
 	command = [sys.executable, os.path.join(SCRIPTS, 'paired.py'), '--a', a,
-		'--b', b, '--cmd', config['checks']['time'], '--json', '--log', log]
+		'--b', b, '--cmd', cmd or config['checks']['time'], '--json',
+		'--log', log]
 
 	if after.get('pair_cap_hours'):
 		command += ['--cap-hours', str(after['pair_cap_hours'])]
+
+	if skip_warmup:
+		command.append('--skip-warmup')
+	if min_pairs is not None:
+		command += ['--min-pairs', str(min_pairs)]
+	if max_pairs is not None:
+		command += ['--max-pairs', str(max_pairs)]
+	if alpha is not None:
+		command += ['--alpha', str(alpha)]
 
 	for name in THREAD_VARIABLES if threads else ():
 		command += ['--env', '{}={}'.format(name, threads)]
@@ -4177,17 +4422,19 @@ def final(args):
 		import io
 
 		with contextlib.redirect_stdout(io.StringIO()):
-			code = run_final(root, config, resolve_id(root, config, args.id))
+			code = run_final(root, config, resolve_id(root, config, args.id),
+				run_threads=not args.no_threads)
 
 		print(json.dumps(read_json(os.path.join(root, 'final.json')) if
 			os.path.exists(os.path.join(root, 'final.json')) else None,
 			indent='\t'))
 		return code
 
-	return run_final(root, config, resolve_id(root, config, args.id))
+	return run_final(root, config, resolve_id(root, config, args.id),
+		run_threads=not args.no_threads)
 
 
-def run_final(root, config, winner):
+def run_final(root, config, winner, run_threads=True):
 	"""The paired timing of `winner` against A0, written to `final.json`:
 	`final` and `end` both call it."""
 
@@ -4212,14 +4459,28 @@ def run_final(root, config, winner):
 	a = export_tree(root, commits[0], os.path.join(folder, commits[0][:12]))
 	b = export_tree(root, commits[winner], os.path.join(folder,
 		commits[winner][:12]))
+	# CoW-seed each exported tree's `.paired-cache` from its measured iteration
+	# cache when present so compiled/JIT toolchains avoid cold rebuilds in `final`.
+	for identifier, tree in ((0, a), (winner, b)):
+		src_cache = os.path.join(iteration_dir(root, identifier), 'cache',
+			commits[identifier][:12])
+		if not (os.path.isdir(src_cache) and os.listdir(src_cache)):
+			src_cache = _existing_a0_cache(root)
+		if src_cache:
+			_clone_cache(src_cache, os.path.join(tree, '.paired-cache'))
+
 	record = {'winner': winner, 'original': 0, 'created': now(),
 		'paired': run_paired(config, a, b, os.path.join(folder, 'paired.log'))}
 
-	# Not after a main comparison that was not made: it would cost as much.
-	if checks.get('threads') and record['paired']['verdict'] not in ('error',
-			'over cap', 'timed out'):
+	# Secondary thread-count sanity check: reuses the just-warmed trees/caches
+	# (`skip_warmup=True`), optional faster `checks.threads_time` probe, and
+	# lighter sequential bounds (6/6 wins -> two-sided p = 0.031 < 0.05).
+	if run_threads and checks.get('threads') and record['paired']['verdict'] \
+			not in ('error', 'over cap', 'timed out'):
 		record['threads'] = run_paired(config, a, b, os.path.join(folder,
-			'threads.log'), threads=checks['threads'])
+			'threads.log'), threads=checks['threads'],
+			cmd=checks.get('threads_time') or checks['time'],
+			skip_warmup=True, min_pairs=6, max_pairs=12, alpha=0.05)
 
 	write_json(os.path.join(root, 'final.json'), record)
 
@@ -4423,11 +4684,26 @@ def end_unsettled(root, state):
 def run_dashboard(root, *flags):
 	"""`(exit code, output)` of the dashboard's own CLI on this search,
 	always naming it: a bare `--stop` would stop every session's
-	publishers."""
+	publishers. Falls back to `uv run --with plotly --with psutil` when
+	`plotly` or `psutil` are missing from `sys.executable`."""
 
-	done = subprocess.run([sys.executable, os.path.join(SCRIPTS, 'dashboard',
-		'autoopt_monitor.py'), root] + list(flags), capture_output=True,
-		text=True)
+	import importlib.util
+
+	script = os.path.join(SCRIPTS, 'dashboard', 'autoopt_monitor.py')
+	has_deps = (
+		importlib.util.find_spec('plotly') is not None
+		and importlib.util.find_spec('psutil') is not None
+	)
+	uv = shutil.which('uv') if not has_deps else None
+	if uv:
+		done = subprocess.run([uv, 'run', '--with', 'plotly', '--with',
+			'psutil', 'python3', script, root] + list(flags),
+			capture_output=True, text=True)
+		if done.returncode == 0:
+			return done.returncode, (done.stdout + done.stderr).strip()
+
+	done = subprocess.run([sys.executable, script, root] + list(flags),
+		capture_output=True, text=True)
 
 	return done.returncode, (done.stdout + done.stderr).strip()
 
@@ -4630,7 +4906,7 @@ def end(args):
 		# After every refusal above, so an ending that will not happen does
 		# not queue for a GPU first.
 		hold_lease(config)
-		code = run_final(root, config, winner)
+		code = run_final(root, config, winner, run_threads=not args.no_threads)
 
 		if code != 0:
 			fail('final did not finish ({}): fix it and run `end` again; '
@@ -4906,7 +5182,7 @@ def spawn_prompt(opening, reads, command=None, closing=None, root=None):
 		lines.append('{}. Read `{}`: {}.'.format(number, path, what))
 
 	if command:
-		lines.append('{}. Bash: `{}`'.format(count, command))
+		lines.append('{}. Run (`run_command`): `{}`'.format(count, command))
 
 	if closing:
 		lines += ['', closing]
@@ -4967,11 +5243,12 @@ def iteration_prompt(root, identifier, exists=False):
 
 
 def spawn_line(description, config, model=True):
-	"""The stderr line beside a spawn prompt: how to make the Agent call."""
+	"""The stderr line beside a spawn prompt: how to call invoke_subagent."""
 
-	return 'spawn with the Agent tool: description "{}"{}\n'.format(
-		description, ', model {}'.format(config.get('subagent_model') or 'opus')
-		if model else ', the session\'s model')
+	chosen = config.get('subagent_model') or DEFAULT_SUBAGENT_MODEL
+	return 'spawn with invoke_subagent (TypeName="self"): Role "{}"{}\n'.format(
+		description, ', Model "{}"'.format(chosen)
+		if model else ', Model "inherit" (the session\'s model)')
 
 
 # A runner call whose parent took longer than this goes in the background:
@@ -6445,8 +6722,9 @@ SETTABLE = {
 	'tests.command': str, 'tests.timeout_seconds': float, 'tests.path': str,
 	'external_validation.note': str, 'subagent_model': str, 'promote': str,
 	'loop_handback': int, 'allow_build_changes': bool,
-	'checks.compare': str, 'checks.time': str, 'checks.first_call': str,
-	'checks.build': str, 'checks.profile': str, 'checks.threads': int,
+	'checks.compare': str, 'checks.time': str, 'checks.threads_time': str,
+	'checks.first_call': str, 'checks.build': str, 'checks.profile': str,
+	'checks.threads': int,
 }
 SETTABLE.update({'after.' + key: kind for key, kind in AFTER_KINDS.items()})
 GATE_FIELDS = {'threshold': float, 'op': str, 'tol': float}
@@ -6801,7 +7079,7 @@ def resume_lines(root, config, state):
 	plan.append('GPU: {}'.format('{} per iteration'.format(config.get(
 		'gpus_per_agent', 1)) if config.get('gpu', True) else 'none'))
 	plan.append('subagent model {}'.format(config.get('subagent_model')
-		or 'opus'))
+		or DEFAULT_SUBAGENT_MODEL))
 	checks = sorted(key for key, value in (config.get('checks') or {}).items()
 		if value)
 	if checks:
@@ -7253,23 +7531,26 @@ def status(args):
 	miner_open = mining.get('stage', 0) > mining.get('done', 0)
 	stages = stage_budget(root, config, state)
 	iterations = iteration_budget(root, config)
-	print('ideas: {} untried, {} tried; idea miner: {}; the next stage is '
-		'called for below {} untried{}{}'.format(untried, tried,
+	print('ideas: {} untried, {} tried; idea miner: {}; next stage triggers '
+		'at <{} untried, {} consecutive misses on root, or >={:.0f}% / {} '
+		'promotions drift{}{}'.format(untried, tried,
 		'stage S{} running since {}'.format(mining['stage'], mining.get(
 			'started', '?')) if miner_open else 'stage S{} done'.format(
 				mining['done']) if mining.get('done') else 'not run yet',
-		MIN_UNTRIED, '; budget: {} idea-miner stage(s)'.format(
+		MIN_UNTRIED, PLATEAU_MISSES, 100.0 * MIN_SHIFT_FRAC,
+		MIN_SHIFT_PROMOTIONS, '; budget: {} idea-miner stage(s)'.format(
 			stages['budget']) if stages['budget'] else '',
 		'; budget: {} iteration(s), {} used'.format(iterations['budget'],
 			iterations['used']) if iterations['budget'] else ''))
 
-	print('subagent model: {}'.format(config.get('subagent_model') or 'opus'))
+	print('subagent model: {}'.format(config.get('subagent_model')
+		or DEFAULT_SUBAGENT_MODEL))
 
 	step2 = state.get('setup') or {}
 	if step2.get('status') == 'waiting':
 		print('setup (step 2): waiting for the user: {}. Ask them in one '
 			'call, then `autoopt.py setup <work> --answer "<their words>"` and '
-			'send the message it prints to the setup subagent (SendMessage); '
+			'send the message it prints to the setup subagent (send_message); '
 			'if it is gone, spawn the prompt printed after it'.format(
 			step2.get('question')))
 	elif step2.get('status') == 'open':
@@ -7291,6 +7572,7 @@ def status(args):
 		print('machine: load {:.1f} on {} cores, {:.0f}% busy, this search\'s '
 			'runs included'.format(load, cores, 100 * load / cores))
 
+	remine_kind, remine_msg = remine_reason(root, config, state, untried)
 	if iterations['exhausted']:
 		print('the budget of {} iteration(s) is used and every one has '
 			'settled: the search stops for `budget` (references/'
@@ -7304,15 +7586,15 @@ def status(args):
 			'is tried or dropped: the search stops for `budget` '
 			'(references/step3-rounds.md, *When to stop*)'.format(
 				stages['budget']))
-	elif untried < MIN_UNTRIED and not miner_open and stages['spent']:
+	elif remine_msg and not miner_open and stages['spent']:
 		print('the budget of {} idea-miner stage(s) is spent, so no new '
-			'stage opens: brief the {} idea(s) left; once none is left the '
-			'search stops for `budget`'.format(stages['budget'], untried))
-	elif untried < MIN_UNTRIED and not miner_open:
-		print('fewer than {} untried ideas: run `autoopt.py '
-			'mine <work>` and spawn the idea miner with what it prints '
-			'(references/step3-rounds.md, *Keeping the ideas*)'.format(
-				MIN_UNTRIED))
+			'stage opens ({}): brief the {} idea(s) left; once none is left '
+			'the search stops for `budget`'.format(
+				stages['budget'], remine_msg, untried))
+	elif remine_msg and not miner_open:
+		print('{}: run `autoopt.py mine <work>` and spawn the idea miner '
+			'with what it prints (references/step3-rounds.md, '
+			'*Keeping the ideas*)'.format(remine_msg))
 
 	busy = working(root)
 
@@ -9193,13 +9475,15 @@ def live_publishers(root):
 	candidates = [os.path.join(root, 'monitor')]
 	if os.path.isdir(base):
 		candidates += [os.path.join(base, name) for name in sorted(os.listdir(base))]
-	index = os.path.expanduser('~/.cache/autoopt-monitor')
-	for name in (sorted(os.listdir(index)) if os.path.isdir(index) else []):
-		try:
-			with open(os.path.join(index, name)) as handle:
-				candidates.append(handle.readline().strip())
-		except OSError:
-			continue
+	for index in (os.path.expanduser('~/.cache/autoopt-monitor'),
+			os.path.join(tempfile.gettempdir(),
+				'autoopt-monitor-{}'.format(os.getuid()))):
+		for name in (sorted(os.listdir(index)) if os.path.isdir(index) else []):
+			try:
+				with open(os.path.join(index, name)) as handle:
+					candidates.append(handle.readline().strip())
+			except OSError:
+				continue
 
 	seen = set()
 	for out_dir in candidates:
@@ -11739,15 +12023,38 @@ def need_proc(what, escape=None):
 			what, '; {}'.format(escape) if escape else ''))
 
 
+def _darwin_cpu_times():
+	"""`(idle, total)` CPU ticks on macOS via Mach host_statistics
+	(HOST_CPU_LOAD_INFO), working inside sandboxes where `ps`/`top` are blocked."""
+
+	try:
+		import ctypes
+		lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+		info = (ctypes.c_uint32 * 4)()
+		count = ctypes.c_uint32(4)
+		# HOST_CPU_LOAD_INFO = 3; fields = (user, system, idle, nice)
+		if lib.host_statistics(lib.mach_host_self(), 3, info,
+				ctypes.byref(count)) != 0:
+			return None
+		total = int(info[0]) + int(info[1]) + int(info[2]) + int(info[3])
+		return int(info[2]), total
+	except Exception:
+		return None
+
+
 def cpu_times():
 	"""`(idle, total)` clock ticks over every CPU since boot, from the
-	`cpu` line of /proc/stat (idle counts iowait); None without it."""
+	`cpu` line of /proc/stat (idle counts iowait) on Linux, or Mach
+	host_statistics on macOS; None when unavailable."""
 
 	try:
 		with open(os.path.join(PROC, 'stat')) as handle:
 			fields = handle.readline().split()
 		values = [int(value) for value in fields[1:9]]
 	except (OSError, ValueError):
+		if (sys.platform == 'darwin' and PROC == '/proc'
+				and not os.environ.get('AUTOOPT_REQUIRE_PROC')):
+			return _darwin_cpu_times()
 		return None
 
 	if not fields or fields[0] != 'cpu' or len(values) < 4:
@@ -11830,11 +12137,80 @@ def busy_threshold(root=None):
 	return BUSY_PERCENT
 
 
+def _darwin_busy_processes(root, seconds=2.0, threshold=None):
+	"""macOS equivalent of `busy_processes`: tries `ps` over `seconds` to name
+	external processes above `threshold` percent of one core, and falls back to
+	Mach host_statistics aggregate CPU usage inside sandboxes where `ps` is
+	blocked."""
+
+	threshold = threshold or busy_threshold(root)
+	work = os.path.realpath(os.path.dirname(root))
+	mine = {os.getpid(), os.getppid()}
+
+	def sample_ps():
+		proc = subprocess.run(['ps', '-axo', 'pid=,user=,%cpu=,args='],
+			capture_output=True, text=True, timeout=5)
+		if proc.returncode != 0:
+			return None
+		out = {}
+		for line in proc.stdout.splitlines():
+			parts = line.strip().split(None, 3)
+			if len(parts) < 4:
+				continue
+			try:
+				pid = int(parts[0])
+				pct = float(parts[2])
+			except ValueError:
+				continue
+			out[pid] = (parts[1], pct, parts[3])
+		return out
+
+	try:
+		first = sample_ps()
+	except (OSError, subprocess.SubprocessError):
+		first = None
+
+	if first is not None:
+		if seconds > 0:
+			time.sleep(seconds)
+		try:
+			second = sample_ps()
+		except (OSError, subprocess.SubprocessError):
+			second = None
+		if second is not None:
+			busy = []
+			for pid, (user, pct2, command) in second.items():
+				if pid in mine or work in command:
+					continue
+				pct1 = first[pid][1] if pid in first else pct2
+				percent = 0.5 * (pct1 + pct2)
+				if percent > threshold:
+					busy.append((pid, user, percent, command[:80]))
+			return sorted(busy, key=lambda item: -item[2])
+
+	# Sandbox fallback: aggregate host CPU usage via Mach host_statistics.
+	sample = cpu_idle(max(seconds, 0.2))
+	if sample is None:
+		return []
+	busy_pct = (100.0 - sample['idle_pct']) * sample['cores']
+	if busy_pct > threshold:
+		return [(0, 'macos-host', busy_pct,
+			'host CPU {:.1f}% busy ({:.2f}/{} cores; ps unavailable)'.format(
+				100.0 - sample['idle_pct'], busy_pct / 100.0,
+				sample['cores']))]
+	return []
+
+
 def busy_processes(root, seconds=2.0, threshold=None):
 	"""`[(pid, user, percent of one core, command)]`, busiest first: the
 	processes outside this search above `threshold` percent over `seconds`
-	(default `busy_threshold`), from /proc. Stops with the reason where
-	/proc is missing, rather than call the machine quiet."""
+	(default `busy_threshold`), from /proc on Linux or ps / Mach
+	host_statistics on macOS."""
+
+	if (sys.platform == 'darwin' and PROC == '/proc' and not has_proc()
+			and not os.environ.get('AUTOOPT_REQUIRE_PROC')):
+		return _darwin_busy_processes(root, seconds=seconds,
+			threshold=threshold)
 
 	need_proc('the busy-machine check', 'set AUTOOPT_SKIP_QUIET_CHECK=1 to '
 		'go on without it')
@@ -11899,8 +12275,9 @@ def busy_words(busy):
 
 
 def busy(args):
-	"""Step 2's quiet check: the processes outside the search above about
-	100% CPU over two seconds. Exit 1 when there is one."""
+	"""Step 2 & pre-run quiet check: the processes outside the search above
+	about 100% CPU over two seconds (on macOS, via ps or Mach host_statistics).
+	With --wait, polls until quiet or --timeout. Exit 1 when still busy."""
 
 	root = resolve(args.root)
 
@@ -11909,29 +12286,43 @@ def busy(args):
 		return 0
 
 	threshold = busy_threshold(root)
-	sampler = CpuSampler()
-	found = busy_processes(root, seconds=args.seconds, threshold=threshold)
-	machine = sampler.sample(0)
 	above = 'above about 100% CPU' if threshold == BUSY_PERCENT else \
 		'above {:g}% CPU'.format(threshold)
+	wait_mode = bool(getattr(args, 'wait', False))
+	poll = max(1.0, float(getattr(args, 'poll', 10.0)))
+	timeout = max(0.0, float(getattr(args, 'timeout', 300.0)))
+	deadline = time.monotonic() + timeout
 
-	if machine:
-		print('machine: {} over {:g} s'.format(machine_words(machine),
-			args.seconds))
+	while True:
+		sampler = CpuSampler()
+		found = busy_processes(root, seconds=args.seconds, threshold=threshold)
+		machine = sampler.sample(0)
 
-	if not found:
-		print('busy: no process outside this search is {}: the machine is '
-			'quiet'.format(above))
-		return 0
+		if machine:
+			print('machine: {} over {:g} s'.format(machine_words(machine),
+				args.seconds), flush=True)
 
-	print('busy: {} process(es) outside this search {} over {:g} s:'.format(
-		len(found), above, args.seconds))
-	for pid, user, percent, command in found:
-		print('  pid {:<8} {:<10} {:>5.0f}%  {}'.format(pid, user, percent,
-			command))
-	print('A busy machine before the baseline is the user\'s decision '
-		'(references/step2-baseline.md, *Check the machine is quiet*)')
-	return 1
+		if not found:
+			print('busy: no process outside this search is {}: the machine is '
+				'quiet'.format(above), flush=True)
+			return 0
+
+		print('busy: {} process(es) outside this search {} over {:g} s:'.format(
+			len(found), above, args.seconds), flush=True)
+		for pid, user, percent, command in found:
+			print('  pid {:<8} {:<10} {:>5.0f}%  {}'.format(pid, user, percent,
+				command), flush=True)
+
+		if not wait_mode or time.monotonic() >= deadline:
+			print('A busy machine before timed runs skews measurements '
+				'(references/step2-baseline.md, *Check the machine is quiet*)')
+			return 1
+
+		remaining = max(0.0, deadline - time.monotonic())
+		sleep_for = min(poll, remaining)
+		print('busy: waiting {:.0f} s for machine to quiet ({:.0f} s left)...'
+			.format(sleep_for, remaining), flush=True)
+		time.sleep(sleep_for)
 
 
 ###
@@ -12207,8 +12598,8 @@ def build_parser():
 		help=argparse.SUPPRESS)
 	one.add_argument('--seed-base', type=int, default=0)
 	one.add_argument('--subagent-model', choices=SUBAGENT_MODELS,
-		default='opus', help='the model iteration subagents are spawned '
-		'with (default: %(default)s)')
+		default=DEFAULT_SUBAGENT_MODEL, help='the model iteration subagents '
+		'are spawned with (default: %(default)s)')
 	one.add_argument('--promote', choices=PROMOTE_MODES, default='auto',
 		help='tree mode: auto, the runner promotes an iteration that passes '
 		'the default keep rule while its parent is still the root; '
@@ -12549,11 +12940,17 @@ def build_parser():
 	pricer.add_argument('root')
 	pricer.set_defaults(func=price)
 
-	busier = subparsers.add_parser('busy', help='step 2: the processes '
-		'outside the search above about 100%% CPU; exit 1 when there is one')
+	busier = subparsers.add_parser('busy', help='check whether processes '
+		'outside the search are above about 100%% CPU; exit 1 when busy')
 	busier.add_argument('root')
 	busier.add_argument('--seconds', type=float, default=2.0,
 		help='how long to sample (default %(default)s)')
+	busier.add_argument('--wait', action='store_true',
+		help='poll until the machine is quiet (up to --timeout seconds)')
+	busier.add_argument('--poll', type=float, default=10.0,
+		help='seconds between polls with --wait (default %(default)s)')
+	busier.add_argument('--timeout', type=float, default=300.0,
+		help='max seconds to wait with --wait (default %(default)s)')
 	busier.set_defaults(func=busy)
 
 	looper = subparsers.add_parser('loop', help='open a phase of the '
@@ -12566,7 +12963,7 @@ def build_parser():
 		'phase, before its subagent reports')
 	looper.add_argument('--stop', action='store_true', help='ask the open '
 		'phase to stop: its next `brief --next` briefs nothing and tells it '
-		'to hand back (for a session with no SendMessage)')
+		'to hand back (for a session with no send_message)')
 	looper.set_defaults(func=loop)
 
 	profiler = subparsers.add_parser('profile', help='run checks.profile on '
@@ -12593,7 +12990,11 @@ def build_parser():
 	widener.add_argument('root')
 	widener.add_argument('--counts', help='comma-separated N (default: 1, '
 		'powers of two, the plan and twice the plan)')
-	widener.add_argument('--reps', type=int, default=2)
+	widener.add_argument('--reps', type=int, default=None, help='repetitions '
+		'per count (default: 2, or 1 with --plan-only when plan is 1)')
+	widener.add_argument('--plan-only', action='store_true', help='cap counts '
+		'at the planned concurrency (for multi-threaded CPU benchmarks where '
+		'gpus_per_agent == 1, verifies 1 solo run instead of probing 2 at once)')
 	widener.add_argument('--write', action='store_true', help='write the '
 		'result on spec.md\'s Width measured line')
 	widener.add_argument('--background', action='store_true', help='start '
@@ -12712,6 +13113,8 @@ def build_parser():
 	finisher.add_argument('--json', action='store_true', help='print final.json')
 	finisher.add_argument('--id', default='best', help='the winner (default: '
 		'best)')
+	finisher.add_argument('--no-threads', action='store_true', help='skip the '
+		'secondary checks.threads paired comparison')
 	finisher.add_argument('--background', action='store_true', help='start '
 		'it detached, writing autooptimize/final.log, and return')
 	finisher.set_defaults(func=final)
@@ -12724,6 +13127,9 @@ def build_parser():
 		'or the user\'s words'.format(', '.join(REASONS)))
 	ender.add_argument('--id', default=None, help='the winner (default: '
 		'best)')
+	ender.add_argument('--no-threads', action='store_true', help='skip the '
+		'secondary checks.threads paired comparison (useful when the second '
+		'thread count is already tracked as an observer)')
 	ender.add_argument('--background', action='store_true', help='start it '
 		'detached, writing autooptimize/end.log, and return (the paired '
 		'timing can take minutes)')

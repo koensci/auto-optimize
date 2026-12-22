@@ -45,23 +45,32 @@ redirection of your own.
    iteration reads the harness for it: the entry point, the call into the
    code under test with its arguments, the inputs and their sizes, and what
    is timed and what is not (`autoopt.py spec $WORK --set Benchmark
-   '<text>'`).
+   '<text>'`). **Follow-up search on the same repo?** When an earlier search
+   already exists under `.auto-optimize/` for the same codebase, copy and
+   adapt its `harness/` and `checks/` as a starting template instead of
+   writing them from scratch.
 2. When a gate compares against the baseline's output, wire up its reference
    (*A gate that compares against the baseline's output*).
 3. When parsing the inputs takes longer than the timed work, parse them once
    (*Parse the inputs once*).
-4. Check the seeding with `check_seeding.py` (*Seeding*), then, for a speed
-   search, time the code's documented speed options against its defaults
-   (*Documented speed options*).
-5. Prove each gate on three kinds of change, and compute any tolerance from
-   data (*Prove the gate*, *Compute a numeric tolerance against real data*).
-   Write the values on `spec.md`'s *Gate proof* line (`autoopt.py spec`).
-6. For a speed or memory search, write the task's checks and prove them
-   (*Write the checks*).
+4. Check the seeding with `check_seeding.py` (*Seeding* — pass
+   `--fixed-input` on deterministic fixed-input benchmarks), then, for a
+   speed search, time the code's documented speed options against its
+   defaults (*Documented speed options*).
+5. For a speed or memory search, write and register the task's checks
+   (*Write the checks*) **before** running `prove`, so gates, `checks.compare`,
+   and `checks.time` are all proven in **one** combined `prove` pass instead
+   of two.
+6. Prove every gate and check together on A0 and planted-fault copies
+   (`same,reorder,lossy,fault_raise`, plus `fault_value` if `lossy` does not
+   already exercise `checks.compare`), and compute any tolerance from data
+   (*Prove the gate*, *Compute a numeric tolerance against real data*). Write
+   the values on `spec.md`'s *Gate proof* line (`autoopt.py spec`).
 7. For a CPU benchmark, measure how many concurrent runs the benchmark
    tolerates and write the verdict on *Width measured* (`autoopt.py width
-   --write`, *Measure what concurrency does to the objective*); for a GPU
-   benchmark, write "one run per GPU".
+   --write`, or `--plan-only --write` for multi-threaded benchmarks whose
+   plan already fixes `gpus_per_agent == 1`; *Measure what concurrency does
+   to the objective*); for a GPU benchmark, write "one run per GPU".
 8. Check that the machine is quiet with `autoopt.py busy` (*Check the
    machine is quiet*).
 9. Run the baseline on its own GPUs and check its report (*GPU leases*,
@@ -69,7 +78,7 @@ redirection of your own.
 10. Seed the knowledge ledger and write A0's README (*After the baseline*).
 11. Close step 2 and report (*Closing step 2*).
 
-`run_iteration.py` refuses the baseline until items 1, 5 and 7 (*Benchmark*,
+`run_iteration.py` refuses the baseline until items 1, 6 and 7 (*Benchmark*,
 *Gate proof*, *Width measured*) are on `spec.md`.
 
 ## Decisions that are the user's
@@ -132,6 +141,11 @@ and the collision shows up as a failure in an unrelated iteration.
   the edit*).
 - `torch.cuda.synchronize()` before reading the clock at each end, or the
   timing measures the launch of the work rather than the work.
+- **macOS / Apple Silicon (P-core pinning):** backgrounded CPU processes
+  without explicit QoS can be demoted to efficiency cores, adding 20–30%
+  wall-clock jitter and causing spurious `prove` failures on `same`. Wrap
+  measured CPU commands in `/usr/sbin/taskpolicy -t 0 -l 0` from the very
+  first draft of `bench.py` and `time_one.py`.
 - Say which device and which batch shape in the README.
 - Choosing between variants, profiling the root and reading generated code:
   `references/measuring.md`.
@@ -307,12 +321,15 @@ Both spreads come from a handful of runs; re-run with `--repeats 5 --others 5`
 before believing a borderline answer. `--scan-only` reads the source and runs
 nothing.
 
-**On a deterministic benchmark the verdict is about machine noise.** A timing
-harness with a fixed input has a seed that varies nothing, so both spreads are
-noise and which is larger is chance. That is harmless, since the noise band
-comes from the runs' own spread, but say so in the README. Better, make the
-seed do real work: having it choose the subset or the order turns the runs
-into independent repeats and makes a bitwise gate cover several inputs.
+**On a deterministic fixed-input benchmark, pass `--fixed-input`.** A timing
+or memory harness on a fixed file has a seed that varies nothing, so running
+4 full multi-seed executions only measures machine noise and exits `1` with a
+noise warning. `python3 $AO/check_seeding.py --fixed-input $WORK/autooptimize/iterations/0`
+runs the static unseeded-randomness scan and skips the 4 redundant runs (exits
+`0` if the scan is clean, `1` if unseeded randomness is found); A0's baseline
+runs still measure the real run-to-run noise band, so say so in the README.
+When you *can* make the seed do real work (choosing a subset or shuffling
+order), run without `--fixed-input` so the runs are independent repeats.
 
 ## Documented speed options
 
@@ -418,17 +435,15 @@ entry point: a change to a shared helper can keep its output identical and
 break every other caller (`references/subagent.md`, *Off-benchmark callers of the code you are
 changing*).
 
-Register them, absolute paths in double quotes, and `checks.threads`, the
-second thread count `final` pairs at, when `spec.md` names one. A check that
-loads the parsed inputs starts its command with
-`AUTOOPT_REF=$WORK/autooptimize/reference`:
+Register them, absolute paths in double quotes. **Skip registering `checks.threads` whenever the second thread count (e.g. `-t 1`) is already recorded as an observer in `bench.py`** — otherwise `end` spends an extra 12+ full-input runs re-verifying a thread count every iteration already measured. Only register `checks.threads` when no observer tracks that thread count; on heavy benchmarks where full-size single-threaded runs would take minutes each, also register `checks.threads_time` pointing at a smaller representative input (e.g. matching the `-t 1` tracking dataset) instead of running `checks.time` at 1 thread. A check that loads the parsed inputs starts its command with `AUTOOPT_REF=$WORK/autooptimize/reference`:
 
 ```bash
 python3 $AO/autoopt.py config $WORK --reason "step 2: the task's checks" \
 	--set checks.compare="python3 $WORK/autooptimize/checks/compare.py {src} {reference}" \
 	--set checks.time="python3 $WORK/autooptimize/checks/time_one.py --src {src}" \
-	--set checks.first_call="python3 $WORK/autooptimize/checks/first_call.py --src {src}" \
-	--set checks.threads=8
+	--set checks.first_call="python3 $WORK/autooptimize/checks/first_call.py --src {src}"
+	# Only when no observer already tracks a second thread count:
+	# --set checks.threads=1 --set checks.threads_time="python3 $WORK/autooptimize/checks/time_one.py --src {src} --threads 1 --small"
 python3 $AO/autoopt.py config $WORK --reason "step 2: how a copy is built" \
 	--set checks.build="make -C {src} -j 8"      # compiled code: as the harness builds
 python3 $AO/autoopt.py config $WORK --reason "step 2: the root's profile" \
@@ -453,25 +468,29 @@ harness builds the worktree (`references/repo-mode.md`, *Setting it up*).
 | `command`, the benchmark | `run_iteration.py`, once per run; `prove` and `width` the same way | in the iteration directory, with `{seed}`, `{out}` (the run's directory, relative to it; `{out_abs}` absolute), `{iteration}` (the iteration's absolute directory), `{src}` (its worktree) and `{cache}` (`iterations/<id>/cache/<commit>`, the commit's first 12 characters, as in `check/` and `profile/`) filled shell-quoted; `CUDA_VISIBLE_DEVICES` set to one leased GPU; killed with its process group after `timeout_seconds`. A non-zero exit, or a `metrics.json` without the objective or a gate, fails the run |
 | `checks.compare` | the runner, after an iteration's first run; `check --reference`; `prove --compare` | `{src}`: the iteration's commit as `git archive` writes it (tracked files, no `.git`) in `iterations/<id>/check/<commit>/`; `{reference}`: `reference/checks/outputs/`; in the iteration directory, with the same timeout. Exit 0 is `pass`, 1 `differ`, anything else or a timeout `error`; its last non-empty line is the `check:` line's summary |
 | caching A0's outputs | the runner, before the first compare and after any change to the compare command, the gates or a file under `checks/` | A0's commit exported to `reference/checks/trees/`; the compare run with `AUTOOPT_WRITE_REFERENCE=1` into a new directory, which must not stay empty; then A0 compared against it, which must pass. Earlier outputs stay beside the new ones |
-| `checks.time` | `final`, through `paired.py` | `{src}`, a tree; the seconds are the last number on its last line; a non-zero exit stops the pairing as a wrong output. Run again at `checks.threads` with `OMP_NUM_THREADS`, `NUMBA_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` all set to it |
+| `checks.time` | `final`, through `paired.py` | `{src}`, a tree; the seconds are the last number on its last line; a non-zero exit stops the pairing as a wrong output. If `checks.threads` is also set (omit it when an observer in `bench.py` already tracks the second thread count), run again at `checks.threads` using `checks.threads_time` (falling back to `checks.time`) with `OMP_NUM_THREADS`, `NUMBA_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` all set to it (`--skip-warmup --min-pairs 6 --max-pairs 12 --alpha 0.05`) |
 | `checks.first_call` | the runner, before an iteration's runs, through `cold.py` | `{src}`, the exported tree; two repetitions, each with `NUMBA_CACHE_DIR`, `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` on an empty directory of its own; the seconds are the last number on its last line. A repetition that exceeds `timeout_seconds` is killed with its process group. |
 | `checks.build` | `variant`, `prove --id`, `finish` and `checkers` | `{src}`: an exported tree under the iteration's `probe/`; run in that tree with the runner's timeout, once per tree, its log beside it as `<tree>.build.log` ending `exit <code>` |
 | `checks.profile` | `promote`, on each new root; `autoopt.py profile --id <id>` by hand | `{src}`: the measured commit exported to `iterations/<id>/profile/<commit>/` and built with `checks.build`; `{out}`: `iterations/<id>/profile/`; in the iteration directory with the runner's timeout. Its standard output becomes `iterations/<id>/profile.txt`; a failure is reported on `promote`'s `profile:` line and never stops a promotion |
 
-**Prove them as you prove a gate**, before the baseline, against a scratch
-reference. Plant two faults, each in a copy of its own: one output value
-changed, and one public function the benchmark never calls raising. `prove
---compare` caches A0's outputs there (`AUTOOPT_WRITE_REFERENCE=1`) and runs
-the compare on every copy: `same` passes, each fault differs. With
-`checks.time` registered it runs that on each copy too, its exit in the row
-(`time exit`): 0 on `same`, non-zero on a fault, or `final` would pair a
-wrong output. It runs only the copies `--make` made, never another folder in
-the scratch directory.
+**Prove gates and checks together in one pass**, before the baseline, against
+a scratch reference. Register `checks.compare`, `checks.time`, `checks.build`,
+and `checks.profile` first, then create all proof copies in one `--make` call
+(`same,reorder,lossy,fault_raise`, adding `fault_value` only if `lossy` does
+not already change an output covered by `checks.compare`). One `prove` run
+caches A0's outputs (`AUTOOPT_WRITE_REFERENCE=1`), CoW-seeds each copy's
+`{cache}` from `out-base/cache` (avoiding cold rebuilds on compiled
+toolchains), exports `AUTOOPT_CACHE` to `checks.compare` and `checks.time`
+(so compiled checks can reuse the binary already built by `bench.py`), and
+verifies gates, `compare`, and `time` on every copy together: `same` and
+`reorder` pass (`time exit 0`), while each fault fails (`compare differ`,
+`time exit` non-zero).
 
 ```bash
-python3 $AO/autoopt.py prove $WORK --make fault_value,fault_raise
-# plant the two faults
-python3 $AO/autoopt.py prove $WORK --compare "python3 $WORK/autooptimize/checks/compare.py {src} {reference}"
+python3 $AO/autoopt.py prove $WORK --make same,reorder,lossy,fault_raise
+# plant the edits in reorder, lossy, and fault_raise (leave same untouched)
+python3 $AO/autoopt.py prove $WORK --background
+python3 $AO/autoopt.py wait $WORK/autooptimize/setup/prove-compare.log
 ```
 
 It takes the registered `checks.compare` when `--compare` is not given. `time_one.py`'s seconds should agree with the runner's
@@ -487,13 +506,17 @@ Measure it on the real benchmark:
 
 ```bash
 python3 $AO/autoopt.py width $WORK --write --background          # writes autooptimize/setup/width.log; runs in $WORK/setup/width/
+# Multi-threaded CPU benchmark whose plan fixes gpus_per_agent == 1 (skips probing 2 concurrent runs):
+python3 $AO/autoopt.py width $WORK --plan-only --write --background
 python3 $AO/autoopt.py wait $WORK/autooptimize/setup/width.log   # repeat until `wait: finished`
 ```
 
-It runs A0's code N at once, each run with its own scratch reference, for N
-in 1, the powers of two up to twice the plan's runs at once, and the plan
-(`--counts` overrides), twice each (`--reps`). It prints the table and the
-largest count the rule below allows, says when that is narrower than the
+It runs A0's code N at once, each run with its own scratch reference (reusing
+one shared/CoW-cloned build cache across runs so A0 is never cold-rebuilt per
+run), for N in 1, the powers of two up to twice the plan's runs at once, and
+the plan (`--counts` overrides; `--plan-only` caps at `plan` and defaults to
+1 solo run when `plan == 1`), twice each (`--reps`). It prints the table and
+the largest count the rule below allows, says when that is narrower than the
 plan (a question for the user), and with `--write` puts the verdict on
 *Width measured*.
 

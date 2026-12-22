@@ -25,6 +25,7 @@ import socket
 import hashlib
 import argparse
 import logging
+import tempfile
 import threading
 import contextlib
 
@@ -251,34 +252,46 @@ def install_assets(out_dir):
 INDEX = '~/.cache/autoopt-monitor'
 
 
-def index_path(out_dir):
+def fallback_index_dir():
+	return os.path.join(tempfile.gettempdir(),
+		'autoopt-monitor-{}'.format(os.getuid()))
+
+
+def index_slug(out_dir):
+	path = os.path.abspath(os.path.expanduser(out_dir))
+	slug = re.sub(r'[^A-Za-z0-9._-]+', '-', path.strip(os.sep)).strip('-')
+	return slug + '-' + hashlib.sha1(path.encode()).hexdigest()[:8] + '.writer'
+
+
+def index_path(out_dir, base=None):
 	"""The index entry naming `out_dir`, one file per payload directory.
 
 	The readable slug alone collides (`/a/b-c` and `/a-b/c`), so a hash of
 	the whole path follows it."""
 
-	path = os.path.abspath(os.path.expanduser(out_dir))
-	slug = re.sub(r'[^A-Za-z0-9._-]+', '-', path.strip(os.sep)).strip('-')
-	slug += '-' + hashlib.sha1(path.encode()).hexdigest()[:8]
-
-	return os.path.join(os.path.expanduser(INDEX), slug + '.writer')
+	folder = os.path.expanduser(INDEX) if base is None else base
+	return os.path.join(folder, index_slug(out_dir))
 
 
 def index_entries():
 	"""Every payload directory an index entry points at, live or not."""
 
-	base = os.path.expanduser(INDEX)
 	out = []
+	seen = set()
 
-	for name in (sorted(os.listdir(base)) if os.path.isdir(base) else []):
-		if not name.endswith('.writer'):
-			continue
+	for base in (os.path.expanduser(INDEX), fallback_index_dir()):
+		for name in (sorted(os.listdir(base)) if os.path.isdir(base) else []):
+			if not name.endswith('.writer'):
+				continue
 
-		try:
-			with open(os.path.join(base, name)) as infile:
-				out.append(infile.readline().strip())
-		except OSError:
-			continue
+			try:
+				with open(os.path.join(base, name)) as infile:
+					target = infile.readline().strip()
+				if target and target not in seen:
+					seen.add(target)
+					out.append(target)
+			except OSError:
+				continue
 
 	return out
 
@@ -286,10 +299,11 @@ def index_entries():
 def forget(out_dir):
 	"""Drop the index entry for `out_dir`, if any."""
 
-	try:
-		os.unlink(index_path(out_dir))
-	except OSError:
-		pass
+	for base in (os.path.expanduser(INDEX), fallback_index_dir()):
+		try:
+			os.unlink(index_path(out_dir, base=base))
+		except OSError:
+			pass
 
 
 def read_heartbeat(out_dir):
@@ -362,11 +376,15 @@ def run(root, out_dir, interval, resource_interval, skip_unchanged=False):
 			(process_identity(os.getpid()) or (None, None))[1] or ''))
 	os.replace(tmp, pidfile)
 
-	entry = index_path(out_dir)
-	os.makedirs(os.path.dirname(entry), exist_ok=True)
-
-	with open(entry, 'w') as out:
-		out.write('{}\n'.format(os.path.abspath(out_dir)))
+	for base in (os.path.expanduser(INDEX), fallback_index_dir()):
+		entry = index_path(out_dir, base=base)
+		try:
+			os.makedirs(os.path.dirname(entry), exist_ok=True)
+			with open(entry, 'w') as out:
+				out.write('{}\n'.format(os.path.abspath(out_dir)))
+			break
+		except OSError:
+			continue
 
 	stopping = threading.Event()
 	paused = threading.Event()

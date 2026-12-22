@@ -617,7 +617,7 @@ def plan(args):
 		return 0
 
 	print('\n'.join(offered['facts']))
-	print('\nAsk the user (AskUserQuestion), "How do you want to ship?":')
+	print('\nAsk the user (ask_question), "How do you want to ship?":')
 
 	for number, (choice, text, description) in enumerate(offered['routes'],
 			1):
@@ -915,6 +915,9 @@ def brief(args):
 		'could not settle.']
 
 	print('\n'.join(lines))
+	sys.stdout.flush()
+	sys.stderr.write(autoopt.spawn_line('Document writer: step 5', config,
+		model=False))
 	return 0
 
 

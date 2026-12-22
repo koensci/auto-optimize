@@ -6,7 +6,7 @@ the user says the search is over. Nothing after it needs the search to run:
 shipping (step 5) and finishing (step 6) read `ended.json`.
 
 ```bash
-python3 $AO/autoopt.py end $WORK --reason <stalled|variations|budget|noise|floor|"<the user's words>"> --background
+python3 $AO/autoopt.py end $WORK --reason <stalled|variations|budget|noise|floor|"<the user's words>"> [--no-threads] --background
 python3 $AO/autoopt.py wait $WORK/autooptimize/end.log   # again, until it prints `wait: finished`
 ```
 
@@ -36,8 +36,14 @@ or tell the user, then run `end` again.
 
 ## What it does, in order
 
-1. Runs `final`: the winner against A0 by paired timing (and at
-   `checks.threads`), written to `final.json`. A search with no timing probe
+1. Runs `final`: CoW-seeds `.paired-cache` on the exported A0 and winner trees
+   from their measured iteration caches (avoiding cold rebuilds), then runs the
+   headline paired timing of the winner against A0 (`--min-pairs 8 --max-pairs 24
+   --alpha 0.005`), and—when `checks.threads` is set and `--no-threads` is not
+   passed—a lighter secondary check at `checks.threads` using `checks.threads_time`
+   (or `checks.time`) with `--skip-warmup --min-pairs 6 --max-pairs 12 --alpha 0.05`
+   (6/6 wins gives exact two-sided `p = 0.031 < 0.05`, reusing the already-warmed
+   trees/caches), written to `final.json`. A search with no timing probe
    (`checks.time`) has none; its medians are the result. A paired run that
    errors stops the ending before anything is written or deleted. Its two
    unrecorded runs price it (`priced:` in `final/paired.log`): when the least

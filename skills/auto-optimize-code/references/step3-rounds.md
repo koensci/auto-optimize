@@ -46,21 +46,22 @@ start:
     autoopt.py brief $WORK --next   # a brief and a spawn prompt for the one
                                     #   slot, from the top untried idea
                                     #   (references/writing-briefs.md)
-    spawn the prompt it printed with the Agent tool, with the description and
-      model its stderr line names (`subagent_model`; the miner keeps the
-      session's). Every later iteration is spawned the same way
+    spawn the prompt it printed with `invoke_subagent` (`TypeName="self"`),
+      using the `Role` and `Model` its stderr line names (`subagent_model`;
+      the miner keeps `Model="inherit"`). Note the returned `conversationId`.
+      Every later iteration is spawned the same way
     start the dashboard publisher (references/dashboard.md)
 
 never end a turn with work in flight and nothing to wake the session:
     a subagent's completion notification wakes it. The fallback, for one
     that stalls without reporting: when `status` or `brief --next` prints
-    `watch: none running`, start `autoopt.py watch $WORK` with the Bash tool's
-    run_in_background. It returns only when status would flag something
-    (a subagent STALLED, a measured iteration with no README after an
-    hour), after 3 hours, or once nothing has been in flight for 30
-    minutes. Never a `sleep` timer: a wake-up after a quiet spell
-    rewrites the whole context, and a timer wakes the session to find
-    nothing to do
+    `watch: none running`, start `autoopt.py watch $WORK` with `run_command`
+    using `WaitMsBeforeAsync: 500` so it backgrounds as a task. It returns
+    only when status would flag something (a subagent STALLED, a measured
+    iteration with no README after an hour), after 3 hours, or once nothing
+    has been in flight for 30 minutes. Never a `sleep` timer: a wake-up
+    after a quiet spell wastes context, and a timer wakes the session to
+    find nothing to do
 
 whenever the subagent reports, and at every wake-up:
     autoopt.py brief $WORK --next   # status --brief (working, STALLED,
@@ -84,12 +85,14 @@ whenever the subagent reports, and at every wake-up:
         autoopt.py promote --id <it>          # when it passes that rule and its
                                               #   parent is still the root
         a refusal naming `run_iteration.py <dir> --full-tests` (a subset
-          test pass): ask its subagent (SendMessage), or a new one with the
+          test pass): ask its subagent (`send_message`), or a new one with the
           prompt `brief --prompt <it>` prints, to run that command, then promote
         autoopt.py validate --round N         # only if configured and approved
-    status says fewer than 2 untried ideas, and no miner runs:
+    status calls for a new idea-miner stage (`fewer than 2 untried ideas`,
+      `plateau (...)`, or `profile drift (...)`), and no miner runs:
       autoopt.py mine, and spawn the idea miner with what it prints
-      (*Keeping the ideas*); keep briefing from what is left meanwhile
+      (*Keeping the ideas*); keep briefing from what is left meanwhile (or
+      drop obsolete earlier-stage lines once the miner reports)
     a GPU search with GPU indices rather than an allocation command, or a
       busy machine (*GPUs for each iteration*, *The machine during the
       search*): `brief --next --gpus <its indices>`, or no brief yet
@@ -117,11 +120,10 @@ search until morning. Once the first iteration is in flight:
 4. When the user answers, apply it and re-run what the default decided
    wrongly, recording it first (`SKILL.md`, *Rules that hold everywhere*).
 
-Claude Code's `askUserQuestionTimeout` setting (`60s`, `5m`, `10m`, or
-`never`, in the user's `settings.json` or `/config`) lets an unanswered
-question continue on its own. Offer it to the user before a long search; do
-not change their settings yourself. A question that continued unanswered gets
-the least-damage answer.
+When the user chose **away** in step 0, do not call `ask_question` while the
+search is running — take the least-damage answer immediately, log it in
+`ideas.md` under *Decisions taken while the user was away*, and report it in
+the next summary.
 
 ## A subagent that goes quiet
 
@@ -152,12 +154,14 @@ never picks one, since two launches seconds apart take the same free card.
 
 `spec.md`'s *Machine and environment* line says how many cores and how much
 memory the search may use: keep the runs at once, and each run's threads,
-inside it. Before every iteration, read `status`'s `machine:` line (`256 cores,
-86% idle, ~219 free over 0.1 s`), a short sample of the CPUs' idle share with
-this search's runs included, never the load average, which counts threads a
-container's quota holds back: an iteration that starts quiet can
-finish contended. `gpus_per_agent` processes at about 100% are the iteration
-working; anything above that is somebody else (`autoopt.py busy $WORK` names
+inside it. Before every iteration on a CPU benchmark, check current CPU usage
+(`python3 $AO/autoopt.py busy $WORK --wait` or `status`'s `machine:` line, which
+samples instantaneous CPU idle share via `/proc/stat` on Linux or Mach
+`host_statistics` on macOS — never relying on load average alone). `run_iteration.py`
+also automatically checks `autoopt.busy_processes` and waits briefly (up to
+`AUTOOPT_BUSY_WAIT_SECS`, default 120 s) before starting timed CPU runs so
+background jobs do not distort measurements. `gpus_per_agent` processes at about
+100% are the iteration working; anything above that is somebody else (`autoopt.py busy $WORK` names
 them).
 
 **The exact test is a same-code control.** The idle share is a hint; the objective is
@@ -177,7 +181,7 @@ holds the frontier however it reads, and cannot be promoted.
 **The machine is busy** when, on a CPU benchmark, any process outside this
 search runs above `busy_percent` (110% of one core by default), or the control's median falls outside the
 noise band. **When it is busy before the first iteration**, put the choice to the
-user with `AskUserQuestion`, giving the idle share, what is running and, once there
+user with `ask_question`, giving the idle share, what is running and, once there
 is one, the control's median against the band. Do not narrow the runs
 quietly.
 
@@ -211,11 +215,19 @@ that reading lands in the orchestrator's. It runs:
 
 - **once setup has closed**, started by the main session: it prices ideas
   against A0's profile (`references/step0-interview.md`, *Handing off step 2*);
-- **whenever `status` says fewer than 2 untried ideas are left** and no
-  miner is running: `autoopt.py mine $WORK` opens the next stage and prints
-  the miner's prompt; spawn one subagent with it, unedited. Keep briefing from
-  what is left while it works. One miner runs at a time; if its subagent
-  died, `mine --force` opens the next stage.
+- **whenever `status` calls for the next stage** and no miner is running —
+  which happens when **fewer than 2 untried ideas remain**, on a **plateau**
+  (`3` consecutive non-promoted iterations on the current root since the last
+  mine, at most once per root so a true plateau still ends via `stalled`), or
+  on **profile drift** (the root improved by `>= 25%` or stacked `>= 3`
+  promotions since the last stage was mined): `autoopt.py mine $WORK` opens
+  the next stage against the current root's fresh profile and prints the
+  miner's prompt; spawn one subagent with it, unedited. `brief --next`
+  automatically prioritizes the new stage `S<n>` ahead of leftover earlier
+  stages, and the orchestrator drops any obsolete earlier-stage lines the
+  miner flags (`autoopt.py drop`). Keep briefing from what is left while it
+  works. One miner runs at a time; if its subagent died, `mine --force` opens
+  the next stage.
 - **never past the user's iteration budget**, `after.budget_iterations`:
   once that many iterations are briefed, `brief --next` briefs nothing, `mine`
   refuses, and the search stops for `budget` when they settle;

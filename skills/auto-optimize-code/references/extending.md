@@ -50,7 +50,7 @@ outputs from `AUTOOPT_REF`, which its command sets
 | `AUTOOPT_SKIP_QUIET_CHECK=1` | skips the busy check before A0, in `width` and in `busy`; the way past it on a machine without `/proc` |
 | `AUTOOPT_SKIP_SPEC_CHECK=1` | skips the refusals while `spec.md` has a TODO line, for tests and scripted searches |
 | `CUDA_VISIBLE_DEVICES` | when set, taken as the GPUs this process already holds under a lease, so `gpu_command` is not run |
-| `CLAUDE_CODE_SESSION_ID` | recorded by `init` as `origin.session`; `tokens` adds the project folder holding that session's transcript to the folders it reads |
+| `AGY_CONVERSATION_ID` / `CLAUDE_CODE_SESSION_ID` | recorded by `init` as `origin.session` (legacy Claude Code `tokens` transcript lookup uses `CLAUDE_CODE_SESSION_ID`) |
 | `GPU_LEASE_DIR` | a folder of GPU lease files the dashboard reads lease holders from (`references/dashboard.md`) |
 | `GPU_SCAN_NVML` | the NVML library file the dashboard loads in place of `libnvidia-ml.so.1` |
 | `JUPYTER_RUNTIME_DIR` | one more folder the dashboard looks in for running Jupyter servers |

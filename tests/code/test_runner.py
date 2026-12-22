@@ -897,7 +897,7 @@ def setup_step(suite, base):
 	message = out.split('If it is gone')[0]
 	suite.check('and, first, a short message for the subagent that asked',
 		out.startswith('Send this to the setup subagent that asked '
-			'(SendMessage):') and 'answered your question ("Width 1 or 2? '
+			'(send_message):') and 'answered your question ("Width 1 or 2? '
 		'Recommended: 1"): "one"' in message and len(message) < 600,
 		message)
 
@@ -2481,8 +2481,8 @@ def reporting(suite, base):
 		and '## The idea' not in done.stdout and '## The idea' in written
 		and len(done.stdout) < 2000, done.stdout)
 	suite.check('with the Agent call\'s description and model on stderr',
-		done.stderr == 'spawn with the Agent tool: description "A4: third '
-		'idea", model opus\n', done.stderr)
+		done.stderr == 'spawn with invoke_subagent (TypeName="self"): Role '
+		'"A4: third idea", Model "inherit"\n', done.stderr)
 	suite.check('the brief names no glossary to read and no new command',
 		'glossary' not in written and 'autoopt.py new' not in written,
 		written[:600])

@@ -68,9 +68,9 @@ WORDS = (
 	('stock', r'\bstock\b', 'name the target branch or its release'),
 	('tool', r'\bauto-optimize\b(?!/)|\bProgrammable Genomics\b', 'a '
 		'posted document does not name the tool or the lab'),
-	('notice', r'(?i)\bgenerated (?:with|by) \[?claude\b|\bwritten (?:by|with) '
-		r'(?:claude|an? (?:ai|llm|model))\b', 'a posted document says '
-		'nothing of how it was written'),
+	('notice', r'(?i)\bgenerated (?:with|by) \[?(?:claude|gemini|antigravity)\b|'
+		r'\bwritten (?:by|with) (?:claude|gemini|antigravity|an? (?:ai|llm|model))\b',
+		'a posted document says nothing of how it was written'),
 )
 # Read in a label: a table cell with no sentence.
 STRICT = (

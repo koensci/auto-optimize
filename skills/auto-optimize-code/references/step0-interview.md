@@ -1,7 +1,7 @@
 # Step 0 — the interview
 
 Everything here is expensive to change later: a gate written down wrong
-invalidates every iteration measured under it. Ask with `AskUserQuestion`; do
+invalidates every iteration measured under it. Ask with `ask_question`; do
 not infer an answer the user has not given. A default the user accepted is
 written "(default, accepted by the user)"; a default nobody was asked about is
 written "(default, not asked: <why>)", and the user sees it in the read-back.
@@ -16,7 +16,7 @@ written "(default, not asked: <why>)", and the user sees it in the read-back.
 ## The questions
 
 The questions come in six groups, asked in this order. A group is as many
-`AskUserQuestion` calls as it needs, at most four questions each, in table
+`ask_question` calls as it needs, at most four questions each, in table
 order; a question that depends on another's answer goes in a later call than
 the one that asks it, and a question that does not apply (a GPU question in a
 search with no GPU, a repository question in plain mode) is skipped. Put the
@@ -34,7 +34,7 @@ subagent prices it at step 2 and brings back any that is large
 
 | Group | Question | Options to offer | Default | Recorded in |
 |---|---|---|---|---|
-| 1, the goal | Where should the search live? | `~/auto-optimize/<YYYY-MM-DD>-<name>/` (Recommended); another directory, on a disk with room for a copy of the code per iteration | the recommended one | the directory given to `init` |
+| 1, the goal | Where should the search live? | `<workspace>/.auto-optimize/<YYYY-MM-DD>-<name>/` (Recommended — stays writable inside the Antigravity sandbox); `~/auto-optimize/<YYYY-MM-DD>-<name>/` (requires sandbox bypass/whitelist); another directory on a disk with room for a copy of the code per iteration | the recommended one | the directory given to `init` |
 | 1 | What is the objective, and is higher or lower better? | the timings, memory or sizes the code already reports | none: never guess | `spec.md` Objective |
 | 1 | What does a representative run look like: which command or call, on which input? | an existing benchmark or script; a command and an input the user names; a proposal from the tests, examples and documentation, which setup writes and reports | none: never guess | Goal and scope; the *Benchmark* line setup writes at step 2 |
 | 1 | What must not move, and by how much? One question per gate, in the forms of *Gates* below | the readings in the *Gates* table; when the user said the output must not change, bitwise identity against the baseline's output (Recommended) | the outputs match the baseline's, in a form the user chooses: a search with no output gate is the user's explicit choice | Gates, and each one's reference |
@@ -43,11 +43,11 @@ subagent prices it at step 2 and brings back any that is large
 | 2, the machine | Does the benchmark need a GPU? | yes; no | what the code uses | `config.json` `gpu` (`init --no-gpu`) |
 | 2 | Whose machine is this, and how much of it may the search use? | at most half of the cores and memory idle when a step starts (Recommended on a machine shared with other jobs); a fixed number of cores and GB; the whole machine | half of what is idle | Machine and environment |
 | 2 | Which environment runs the code, and may the search install packages into it? | the environment active in this session, nothing installed (Recommended); an environment or activation command the user names; a new one built under `$WORK/inputs/env/` | the session's, nothing installed | Machine and environment; the start of `--command` and `--tests` |
-| 2 | Does the task name a worker, rank or thread count (`-p 4`, 8 threads)? An algorithm search asks its thread-count row instead, and this is that answer | the count; none | none | `config.json` `workers` (`init --workers`): A0 must show that many threads running at once |
+| 2 | Does the task name a worker, rank or thread count (`-p 4`, 8 threads)? An algorithm search asks its thread-count row instead, and this is that answer | the count; none | none | `config.json` `workers` (`init --workers`): Linux only (needs `/proc`); on macOS omit `--workers` and record the thread count in `spec.md` instead |
 | 2 | Is the code compiled? How is it built, and which compiler and flags must every build use? They are fixed for A0 and every iteration | the project's own build command and defaults, no variables (Recommended); name them (`CC=…`, `CFLAGS=…`) | the project's own | `init --build-env VAR=VALUE` (`config.json` `build_env`); the build at the start of `--command` |
 | 2 | GPU search: how many GPUs does one iteration hold? Otherwise: how many of an iteration's runs go at once? | 1 (Recommended); 2; 4; the shapes in *Runs and GPUs* | 1 | Plan (`--gpus-per-agent`) |
 | 2 | GPU search: which command gives a run its GPUs? | where the machine has an allocator or a scheduler, its words before a command, such as `srun --gres=gpu:1` (Recommended there); on a machine the user has to themselves, `env CUDA_VISIBLE_DEVICES=<index>` with the index they name (Recommended there). On a machine shared with other jobs, never offer a fixed index | none: always asked in a GPU search | `config.json` `gpu_command` (`init --gpu-command`) |
-| 3, the rules | How many runs per iteration? | 5 (Recommended); 1; 3; 10 | 5 | Plan |
+| 3, the rules | How many runs per iteration? | 3 screen / 5 confirm staged (`--staged --runs 3 --confirm-runs 5`, Recommended for low-noise or compiled benchmarks on a dedicated machine); 5 (Recommended for noisy/stochastic benchmarks); 1; 3; 10 | 3/5 staged (low-noise/compiled) or 5 (noisy) | Plan (`--runs`, `--staged`, `--confirm-runs`) |
 | 3 | Which observers should every run record? | your proposed list (Recommended); fewer | your proposal | Observers |
 | 3 | What earns a promotion, and what breaks a tie? | a median beyond the noise band of the parent's (Recommended); plus a tie rule such as "compile time decides a runtime tie" | no tie rule | Keep rule |
 | 3 | Is anything off limits? | none (Recommended); named files, flags, functions | none | Off limits |
@@ -58,10 +58,10 @@ subagent prices it at step 2 and brings back any that is large
 | 4 | Plain mode: is there a test suite to run on every iteration? | its command, with thread pools pinned; none | none | `init --tests` |
 | 4 | Are there bugs you already know of in this code? Do the inputs or model weights carry license terms that restrict their use? | none (Recommended); the bugs, in the user's words; the terms, or where they are | none | `$WORK/interview/known-bugs/`; `$WORK/interview/TERMS.md` |
 | 5, running it | Setup's own questions (a busy machine, a tolerance, a faster documented flag): ask each, or take the recommended answer and report it? | ask (Recommended); take the recommended answers | ask | `config --set after.setup_questions=recommended` |
-| 5 | Which model runs the iteration subagents and the setup subagent? (The idea miner and the orchestrator run on this session's model.) | opus (Recommended); sonnet; haiku; fable | opus | `config.json` `subagent_model` (`init --subagent-model`) |
+| 5 | Which model runs the iteration subagents and the setup subagent? (The idea miner and the orchestrator run on this session's model.) | inherit (Recommended); pro; flash; flash_lite | inherit | `config.json` `subagent_model` (`init --subagent-model`) |
 | 5 | How will you watch the search? | the notebook, where JupyterLab runs on this machine (Recommended); a static HTML page; the terminal only | the notebook where JupyterLab is found, else the terminal | which line of the first table of `references/dashboard.md` the user is told; the publisher starts either way |
 | 5 | How much may the search spend? | no limit: the stop criteria decide (Recommended); a number of iterations (A0 and same-code controls do not count); a number of idea-miner stages (each stage is one batch of ideas the miner writes from the root's profile; the search stops once every idea from them is tried or dropped); wall-clock hours | no limit | iterations: `after.budget_iterations`; stages: `after.budget_stages`; hours: `after.budget_hours`. Each is the `budget` reason to stop |
-| 5 | Will you be away while it runs? | answering when asked (Recommended); away: unanswered questions continue on the answer that does the least damage | answering | Goal and scope; when away, offer Claude Code's `askUserQuestionTimeout` setting (`references/step3-rounds.md`, *Questions while the search runs*) |
+| 5 | Will you be away while it runs? | answering when asked (Recommended); away: unanswered questions continue on the answer that does the least damage | answering | Goal and scope; when away, do not block on `ask_question` during the search — take the least-damage default and record it (`references/step3-rounds.md`, *Questions while the search runs*) |
 | 6, after the search | End the search on the stop criteria, or ask you? Reclaim the disk at the end? | `stop`: `ask` (Recommended) or `auto`; `disk`: `ask` (Recommended), `keep` or `prune`; `pair_cap_hours`: 4 (Recommended), the most the paired timing at `end` may take | `ask`, `ask`, 4 | `config.json` `after` (`init --after JSON`, `config --set after.X=V`) |
 | 6 (repository mode) | The oldest toolchain the repository supports? May the new unit tests edit the repository's test driver? The trailer line every commit message ends with? | `oldest_toolchain_command`: a command that builds and tests a tree, `{src}`, with the oldest compiler or library the repository supports, or null when there is none (`references/promotion.md`, *The preflight*); `tests_driver_edit` `yes`, `no` or `ask`; `commit_trailer` from the main session's instructions, verbatim | null; `ask`; no trailer | the same `after` block |
 
@@ -166,8 +166,7 @@ a later one.
 
 ## Runs and GPUs
 
-**Runs per iteration** default to 5: every iteration, A0 included, runs that
-many, one seed each, and the median of five resists two bad seeds. One is
+**Runs per iteration** default to 5 (or **staged 3/5** via `--staged --runs 3 --confirm-runs 5` for low-noise / compiled benchmarks on a dedicated machine): in staged mode every iteration screens in 3 runs (~40% faster on non-winners) and automatically runs the remaining 2 runs whenever the median nears the frontier, keeping 5-run confirmation before any promotion while A0 still runs 5 seeds to set the noise band. Without staging, every iteration runs all 5 seeds, and the median of five resists two bad seeds. One is
 honest only for a deterministic benchmark, such as a timing harness with a
 fixed input. Quote the cost as runs per iteration times the iterations, A0
 included.

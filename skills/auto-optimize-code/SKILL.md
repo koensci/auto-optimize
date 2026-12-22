@@ -68,24 +68,35 @@ A round ends when an iteration is promoted.
 
 | For | Needs |
 |---|---|
-| everything | Linux, Python 3.9 or later, git. The core scripts use only the standard library |
-| the orchestration | Claude Code's Agent (subagents) and AskUserQuestion tools; SendMessage and Monitor where available |
+| everything | Linux or macOS, Python 3.9 or later, git. The core scripts use only the standard library |
+| macOS & sandbox notes | On macOS (no `/proc`), `CpuSampler` and `autoopt.py busy` measure instantaneous CPU usage natively via Mach `host_statistics(HOST_CPU_LOAD_INFO)` (plus `ps` when permitted outside sandboxes), and `run_iteration.py` checks/waits for CPU quietness before starting timed CPU runs; wrap measured CPU benchmark commands in `/usr/sbin/taskpolicy -t 0 -l 0` on Apple Silicon to prevent background E-core demotion jitter; omit `--workers` in `init` (thread counting needs Linux `/proc`); Python `fcntl.flock` works natively. Where system `python3` lacks `plotly`/`psutil`, run `autoopt_monitor.py` through `uv run --with plotly --with psutil python3` (especially for `--export`, `--status`, `--stop`, and `--start`, followed by `&& open $WORK/dashboard.html` on macOS). Keep `$WORK` inside the active workspace (e.g., `<workspace>/.auto-optimize/<YYYY-MM-DD>-<name>/`) so all subagent commands run inside the sandbox without permission prompts |
+| the orchestration | Antigravity's `invoke_subagent` (`TypeName="self"`), `ask_question`, `send_message`, and `run_command` tools |
 | a GPU search | `CUDA_VISIBLE_DEVICES`, set by the machine's GPU allocator, or by `env CUDA_VISIBLE_DEVICES=<index>` on a machine with none; either is recorded as `gpu_command` |
 | the dashboard in a notebook | JupyterLab, IPython and plotly; psutil for the host and process panels |
-| a static dashboard (`--export`) | plotly |
+| a static dashboard (`--export`) | plotly (plus psutil for host/process metrics; use `uv run --with plotly --with psutil python3 $AO/dashboard/autoopt_monitor.py $WORK/autooptimize --export $WORK/dashboard.html && open $WORK/dashboard.html` when not installed in system Python) |
 | the task's checks and the preflight, which export an iteration's tree | `tar` |
 
-Linux-only commands (`flock`, `/proc`, `/sys`) are marked where used.
+Linux-only commands (`flock` CLI, `/proc`, `/sys`) are marked where used.
+
+## Antigravity tool mapping
+
+Use these Antigravity tools wherever the workflow orchestrates subagents, asks the user, or runs commands:
+
+| Role | Antigravity tool & usage |
+|---|---|
+| Spawn a subagent (setup, idea miner, orchestrator, iteration, document writer) | `invoke_subagent` with `TypeName="self"`, `Role="<description from stderr>"`, `Model="<inherit\|pro\|flash\|flash_lite>"`, `Prompt="<prompt printed on stdout>"`. Record the returned `conversationId`. Subagents run asynchronously and wake this session automatically on completion — never poll. |
+| Message a running/waiting subagent | `send_message` with `Recipient="<conversationId>"`, `Message="<text>"` |
+| Structured user questions (interview, shipping, busy machine) | `ask_question` (use `is_multi_select: true` for document checklists) |
+| Run shell commands | `run_command` (`WaitMsBeforeAsync: 10000` for normal commands; `WaitMsBeforeAsync: 500` for background watchers like `autoopt.py watch $WORK`) |
 
 ## Paths in every command
 
 ```bash
-AO=${CLAUDE_SKILL_DIR}/scripts   # ${CLAUDE_SKILL_DIR}: the directory holding this SKILL.md
+AO="$HOME/.gemini/config/skills/auto-optimize-code/scripts"
 WORK=<the search's directory: the one holding autooptimize/>
 ```
 
-Every reference file uses these. If `${CLAUDE_SKILL_DIR}` is not expanded,
-write this file's directory as an absolute path. A brief gives both, absolute.
+Every reference file uses `$AO` and `$WORK`. A brief gives both as absolute paths.
 
 ## The steps
 
@@ -154,8 +165,11 @@ as `not started`, `running` or `complete`, with the next command; `render`
 writes the file, and `end` calls it.
 
 **The search directory is chosen at step 0 and never moved.** Ask, offering
-`~/auto-optimize/<YYYY-MM-DD>-<name>/` as the default. Moving it breaks
-the absolute paths in git's worktree records, `config.json` and the harness.
+`<workspace>/.auto-optimize/<YYYY-MM-DD>-<name>/` as the default (stays inside
+the Antigravity sandbox without permission prompts, and stays untracked by git;
+`~/auto-optimize/<YYYY-MM-DD>-<name>/` is also fine if outside-workspace access
+is whitelisted). Moving it breaks the absolute paths in git's worktree records,
+`config.json` and the harness.
 
 **A running search MUST NOT wait on the user.** Once iterations are in
 flight, do not end a turn on a question. Take the answer that does the least
@@ -196,10 +210,11 @@ every wake-up. An iteration whose subagent is
 gone goes to a new one (`references/step3-rounds.md`, *A subagent that goes
 quiet*).
 
-**No call lasts longer than four minutes**, for any agent: the prompt cache
-lives five, and the turn after a longer call writes the whole context to it
-again, at many times the price of reading it. A foreground command takes the Bash tool's `timeout: 240000`; one that may
-pass that starts in the background and is watched with `autoopt.py wait <log>`
+**No call lasts longer than four minutes**, for any agent: keep turns
+responsive and avoid long blocking waits. A foreground `run_command` call uses
+`WaitMsBeforeAsync: 10000` (commands still running after the wait automatically
+background and notify when finished); one expected to take several minutes
+starts with `--background` and is watched with `autoopt.py wait <log>`
 (it returns within 200 s with the new lines), repeated until it prints `wait:
 finished`.
 `end`, `final`, `validate`, `run_iteration.py`, `width` and `prove` take
