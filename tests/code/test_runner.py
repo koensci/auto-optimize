@@ -1154,8 +1154,8 @@ def idea_miner(suite, base):
 
 	out = call([AUTOOPT, 'status', search])
 	suite.check('status counts the ideas and names the miner\'s stage',
-		'ideas: 1 untried, 1 tried; idea miner: stage S1 done; the next stage '
-		'is called for below 2 untried' in out, out[:600])
+		'ideas: 1 untried, 1 tried; idea miner: stage S1 done; next stage '
+		'triggers at <2 untried' in out, out[:600])
 	brief = call([AUTOOPT, 'status', search, '--brief'])
 	header = lambda text: next(l for l in text.splitlines() if l.startswith('id '))
 	suite.check('status --brief folds the gates into one column and drops the '
